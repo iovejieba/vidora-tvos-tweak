@@ -1,0 +1,55 @@
+name: build
+
+# 免费账号跑不了 macos-* runner（秒取消，steps: 0），所以全部在 ubuntu 上交叉编译。
+# 静态库不经过链接器，直接绕开 zig 的 "unable to find libSystem system library"。
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  static-lib:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取 zig 0.13
+        run: |
+          curl -sSL -o zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+
+      - name: 取 theos/sdks 的 AppleTVOS12.4.sdk（稀疏检出）
+        run: |
+          git clone --filter=blob:none --no-checkout --depth 1 https://github.com/theos/sdks.git /tmp/sdks-repo
+          cd /tmp/sdks-repo
+          git sparse-checkout init --cone
+          git sparse-checkout set AppleTVOS12.4.sdk
+          git checkout
+          mkdir -p "$GITHUB_WORKSPACE/sdks"
+          mv AppleTVOS12.4.sdk "$GITHUB_WORKSPACE/sdks/"
+
+      - name: 编译静态库 + 校验
+        run: |
+          ZIG="$PWD/zig-linux-x86_64-0.13.0/zig" \
+          SDK="$PWD/sdks/AppleTVOS12.4.sdk" \
+          OUT="$PWD/build" \
+          bash scripts/build_static.sh
+
+      - name: 校验 dylib 源也能编过（不做链接，只保证编译层不烂）
+        run: |
+          SDK="$PWD/sdks/AppleTVOS12.4.sdk"
+          ./zig-linux-x86_64-0.13.0/zig cc -target aarch64-tvos.15.0 \
+            -isysroot "$SDK" -I"$SDK/usr/include" \
+            -fobjc-arc -O2 -Wno-unused-function -Wno-nullability-completeness \
+            -c -o /tmp/vbmm.o src/VidoraBypass.mm
+          echo "objc 版本编译通过"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libVidoraBypass.a
+          path: build/lib/libVidoraBypass.a
+          if-no-files-found: error

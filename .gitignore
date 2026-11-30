@@ -1,0 +1,10 @@
+build/
+sdks/
+obj/
+*.o
+*.a
+*.dylib
+*.ipa
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,11 @@
+# Linux CI 上执行，脚本必须 LF，否则 `bash: $'\r': command not found`
+* text=auto eol=lf
+*.sh   text eol=lf
+*.py   text eol=lf
+*.c    text eol=lf
+*.h    text eol=lf
+*.mm   text eol=lf
+*.yml  text eol=lf
+*.md   text eol=lf
+*.a    binary
+*.o    binary

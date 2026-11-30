@@ -1,0 +1,74 @@
+# Vidora tvOS SDK / 侧载补丁 · 交叉编译
+
+免费 GitHub 账号跑不了 `macos-*` runner（秒取消，`steps: 0`），所以整套东西在
+`ubuntu-latest` 上用 zig 交叉编译。
+
+## 内容
+
+| 路径 | 作用 |
+|---|---|
+| `src/VidoraBypass.c` | 纯 C 单文件补丁：App Group 容器重定向 + UserDefaults 家族键通配 |
+| `include/VidoraBypass.h` | 对外只有 `vb_install()` / `vb_version()` |
+| `scripts/build_static.sh` | 交叉编译 → `libVidoraBypass.a` |
+| `scripts/verify_lib.py` | 离线校验归档结构、platform、导出符号、依赖洁净度 |
+| `scripts/patch_vidora.py` | IPA 侧：清 load command + AOB 补丁 + 注入 dylib |
+| `scripts/check_hooks.py` | 离线核对 hook 目标在目标二进制里是否真实存在 |
+
+## zig 的两个坑（这仓库的全部意义）
+
+1. **target 写法**
+   - `arm64e-apple-tvos15.0` → `UnknownArchitecture`
+   - `aarch64-apple-tvos` / `aarch64-apple-tvos.15.0` → `UnknownOperatingSystem`
+   - `aarch64-tvos.15.0` → **编译能过**
+
+2. **静态库反而绕开了链接坑**
+   `zig cc -dynamiclib` 会去找 libSystem，报
+   ```
+   error: unable to find libSystem system library
+   ```
+   zig 自带 `lib/libc/darwin/libSystem.tbd` 只声明 `macos/maccatalyst`；
+   换 theos SDK 的 `libSystem.B.tbd`（`platform: tvos`）也不行，它不支持在
+   tvos 上解析该 tbd 的 `reexported-libraries`。
+
+   **静态库不链接**，所以 `zig cc -c` + `zig ar` 直接产出，无需处理 libSystem。
+   这也正是选静态库路线而不是 dylib 路线的实际理由。
+
+## 用法
+
+```bash
+# 本地/CI：产出静态库
+ZIG=/path/to/zig SDK=/path/to/AppleTVOS12.4.sdk bash scripts/build_static.sh
+python scripts/verify_lib.py build/libVidoraBypass.a
+
+# IPA 侧
+python scripts/patch_vidora.py --ipa "Vidora (tvOS)_1.0.7.ipa" --verify-only
+python scripts/patch_vidora.py --ipa <ipa> --dylib <dylib> --out out.ipa
+```
+
+## 目标工程侧接入
+
+```objc
+extern int vb_install(void);
+
+- (BOOL)application:(UIApplication *)app
+    didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    vb_install();      // 幂等，调多次无害
+    return YES;
+}
+```
+
+链接期需要把 `libVidoraBypass.a` 放进 `OTHER_LDFLAGS`，并加 `-ObjC`
+（`vb_install` 是 C 符号，正常引用即可；`-ObjC` 是为了同一静态库里
+将来的 ObjC 分类不被剥掉）。
+
+## 产物校验（已实测）
+
+```
+archive: build/libVidoraBypass.a (24584 B)
+  member VidoraBypass.o   cpu=0x100000c sub=0x0 platform=3 size=24376
+  symbol vb_install       OK
+  symbol vb_version       OK
+RESULT: ALL OK
+```
+
+`platform=3` 是 tvOS；`sub=0x0` 是 arm64（可链接进 arm64e 主二进制）。
