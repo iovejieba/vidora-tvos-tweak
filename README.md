@@ -13,6 +13,23 @@
 | `scripts/verify_lib.py` | 离线校验归档结构、platform、导出符号、依赖洁净度 |
 | `scripts/patch_vidora.py` | IPA 侧：清 load command + AOB 补丁 + 注入 dylib |
 | `scripts/check_hooks.py` | 离线核对 hook 目标在目标二进制里是否真实存在 |
+| `docs/INTEGRATION.md` | 给主工程的接入说明（Xcode 设置、Swift/ObjC 调用、排查） |
+
+## CI 状态
+
+`ubuntu-latest` + zig 0.13 交叉编译，已跑通：
+
+```
+Run build / static-lib  ->  success
+artifact: libVidoraBypass.a (24696 B)
+  member VidoraBypass.o   cpu=0x100000c sub=0x0 platform=3 size=24488
+  symbol vb_install       OK
+  symbol vb_version       OK
+RESULT: ALL OK
+```
+
+> 第一次跑挂在「ObjC 源编译校验」那步：漏了 `-F"$SDK/System/Library/Frameworks"`，
+> `Foundation/Foundation.h` 找不到。已修（commit `74f16e6`）。
 
 ## zig 的两个坑（这仓库的全部意义）
 
