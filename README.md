@@ -89,3 +89,42 @@ RESULT: ALL OK
 ```
 
 `platform=3` 是 tvOS；`sub=0x0` 是 arm64（可链接进 arm64e 主二进制）。
+
+## 免费账号 App ID 配额（error 9120）
+
+```
+Your maximum App ID limit has been reached.
+You may create up to 10 App IDs every 7 days.
+```
+
+这是 **Apple 侧硬限制**，不是签名工具的问题。atvloadly / Sideloadly / AltStore 都一样，
+它们遇到不存在的 App ID 就会调 `addAppId.action`，10 个用完就卡死。
+
+**Vidora 会吃两个额度**：主包 + `VidoraTS.appex`（`com.apple.tv-top-shelf`）。
+
+### 两条解法
+
+`scripts/reduce_appids.py`：
+
+```bash
+# ① 删掉 Top Shelf 扩展：2 个额度 -> 1 个额度
+python scripts/reduce_appids.py --ipa in.ipa --out out.ipa --strip-plugins
+
+# ② 再把 bundle id 改成一个你账号里已存在的 App ID：
+#    已存在就不会再 addAppId，彻底绕开配额
+python scripts/reduce_appids.py --ipa in.ipa --out out.ipa     --strip-plugins --bundle-id com.snowlee.eplayerx
+```
+
+Top Shelf 只是 Apple TV 主屏顶部推荐位，删掉不影响启动 / 播放 / 会员。
+
+> bundle id 改写后 `documents` 里的旧数据路径会变（App 视为新应用），
+> 但 Vidora 的 App Group 已经由补丁重定向到沙盒内，CloudKit 也已 `.none`，不受影响。
+> 剩下的旧 id 只有遥测/日志标签和 StoreKit 产品 ID —— 产品 ID 由
+
+`localTier` / `tierOf` 补丁常量兜住，不依赖真实购买。
+
+### 配额怎么等
+
+7 天滚动窗口。想立刻知道哪天恢复，去
+[developer.apple.com/account/resources/identifiers](https://developer.apple.com/account/resources/identifiers/list)
+数一下现有 App ID，超过 10 天前的那些会自动释放额度。
