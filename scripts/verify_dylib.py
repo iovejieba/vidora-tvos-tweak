@@ -266,7 +266,8 @@ def main():
             fails.append("缺导出符号 %s" % sym.decode())
 
     # ---- 依赖洁净度 ----
-    for bad in (b"UIKit", b"SwiftUI", b"SwiftData", b"CloudKit"):
+    # CloudKit/CoreData 是 B/C/D 层要 hook 的目标，出现是预期的
+    for bad in (b"UIKit", b"SwiftUI", b"SwiftData"):
         if bad in blob:
             fails.append("意外依赖 %s" % bad.decode())
 
