@@ -1,33 +1,42 @@
 /*
  * VidoraBypass.c — Vidora (tvOS) 侧载补丁，纯 C 单文件
  *
- * 参考 SenPlayer tvOS 已实测通过的方案（src/SenPlayerTv.m），
- * 逐条对齐，只保留 Vidora 用得上的部分。
+ * ════════════════════════════════════════════════════════════════════════
+ * ★ 关键约束：constructor 阶段不能碰 ObjC / Foundation
+ * ════════════════════════════════════════════════════════════════════════
  *
- * ─────────────────────────────────────────────────────────────
- * SenPlayer 的教训（照抄）
- * ─────────────────────────────────────────────────────────────
- *   1. App Group 要返回 **Documents**，不是 tmp。
- *      数据库落在这里；tmp 会被系统在空间紧张时清理，表现为数据丢失。
- *   2. 必须同时兜住 `-[NSUserDefaults initWithSuiteName:]`。
- *      App 里硬编码 group.* 时，自签拿到的空域会让"设置存不住"甚至崩。
- *      处理方式：group.* 一律回落 standardUserDefaults。
- *   3. hook 必须保存原 IMP，**绝不能** `objc_msgSend(self, _cmd, ...)` ——
- *      _cmd 就是 hook 自己，会无限递归炸栈。
+ * 实测崩溃（v9，ips 2026-12-01-184603）：
  *
- * ─────────────────────────────────────────────────────────────
- * Vidora 的具体情况
- * ─────────────────────────────────────────────────────────────
- *   主二进制里 App Group 相关只有 1 处：
- *       0x102356831  "containerURLForSecurityApplicationGroupIdentifier:"
- *   实际调用点 4 处（0x10003A11C / 0x100047BE4 / 0x100047E2C / 0x10027DD38）。
+ *     vb_install
+ *       +[NSString stringWithUTF8String:]
+ *         _platform_strlen          <- EXC_BAD_ACCESS, KERN_INVALID_ADDRESS
+ *                                        possible pointer authentication failure
  *
- *   SwiftData 的 ModelContainer 会用 group.date.wwmm.vidora 作为
- *   store 目录。自签 profile 没这个 group，containerURLFor... 返回 nil，
- *   SwiftData 内部断言失败 → App.main() 里 fatalError。
+ * 原因：constructor 在 dyld 的 runInitializersBottomUp 阶段执行，此时
+ * Foundation 的 ObjC 类还没完成 bind/初始化，`objc_getClass("NSString")`
+ * 拿到的指针是不可用的（arm64e 上甚至过不了 ptrauth）。
  *
- *   所以这里返回 Documents，路径结构与 group 容器一致（有 Library 等），
- *   SwiftData 在 Documents 下建库即可。
+ * 所以：
+ *   1. constructor 里**只用纯 C**（write / syscall），不碰任何 ObjC
+ *   2. 真正装 hook 的动作，延后到 ObjC 就绪之后
+ *      —— 用 dyld 的 __DATA,__mod_init_func 太早，
+ *         改成在主程序 main 之前的最后一个构造时机也不可靠，
+ *         所以用 dispatch_async 投到主队列（libdispatch 是 C API，可以碰）
+ *
+ * 这也解释了为什么前几版的 hook 全部空转：根本没有 constructor，
+ * 而这一版有了 constructor 却在里面崩掉。
+ *
+ * ════════════════════════════════════════════════════════════════════════
+ * 功能（对齐 SenPlayer tvOS 已实测方案）
+ * ════════════════════════════════════════════════════════════════════════
+ *   E   -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]
+ *       -> Documents（不是 tmp：数据库落这里，tmp 会被系统清理）
+ *   E2  -[NSUserDefaults initWithSuiteName:]   group.* -> standardUserDefaults
+ *   C   UserDefaults 家族键兜底（pro/vip/entitle/...）
+ *
+ * Vidora 主二进制里 App Group 相关只有 1 个 selector，实际调用点 4 处。
+ * SwiftData 的 ModelContainer 用 group.date.wwmm.vidora 作 store 目录，
+ * 自签 profile 没这个 group，containerURLFor... 返回 nil -> SwiftData 断言失败。
  */
 
 typedef unsigned long      NSUInteger;
@@ -48,21 +57,55 @@ extern void *method_setImplementation(void *m, void *imp);
 extern int  objc_getClassList(Class *buffer, int count);
 
 extern id   objc_msgSend(id self, SEL op, ...);
-extern void NSLog(id format, ...);
 
-/* NSFileManager 目录常量 */
+/* libdispatch 是纯 C API，constructor 阶段可用 */
+extern void *dispatch_get_main_queue(void);
+extern void dispatch_async(void *queue, void (^block)(void));
+
+/* 纯 C 日志：不走 NSLog（要 Foundation），直接写 stderr */
+extern long write(int fd, const void *buf, unsigned long n);
+extern unsigned long strlen(const char *s);
+
 #define VB_NS_DOCUMENT_DIRECTORY   9
 #define VB_NS_CACHES_DIRECTORY    13
 #define VB_NS_USER_DOMAIN_MASK     1
 
-static id VB_String(const char *utf8) {
-    id cls = objc_getClass("NSString");
-    return cls ? objc_msgSend(cls, sel_registerName("stringWithUTF8String:"), utf8) : 0;
+/* ========================================================================= */
+/* 纯 C 日志（constructor 安全）                                              */
+/* ========================================================================= */
+
+static void vb_puts(const char *s) {
+    if (!s) return;
+    write(2, "[VidoraBypass] ", 16);
+    write(2, s, strlen(s));
+    write(2, "\n", 1);
 }
 
-static void VB_Log(const char *msg) {
-    id fmt = VB_String("[VidoraBypass] %s");
-    if (fmt) NSLog(fmt, msg);
+/* ========================================================================= */
+/* ObjC 就绪探测                                                              */
+/* ========================================================================= */
+
+/*
+ * objc_getClass 在 dyld 早期会返回未绑定指针。这里做一次保守校验：
+ *   1. 指针非空
+ *   2. 指针对齐
+ *   3. class_getName 能读出来且不是空串
+ * 只有全部通过才认为 ObjC 就绪。
+ */
+static int vb_objc_ready(void) {
+    Class ns;
+    const char *nm;
+
+    ns = objc_getClass("NSString");
+    if (!ns) return 0;
+    if (((unsigned long)ns & 7) != 0) return 0;
+
+    nm = class_getName(ns);
+    if (!nm) return 0;
+    if (nm[0] == 0) return 0;
+    /* 类名应当以 'N' 开头（NSString） */
+    if (nm[0] != 'N') return 0;
+    return 1;
 }
 
 /* ========================================================================= */
@@ -114,7 +157,7 @@ static int VB_Hook(Class cls, const char *selName, void *imp) {
 }
 
 /* ========================================================================= */
-/* 大小写无关子串匹配                                                         */
+/* 字符串小工具                                                               */
 /* ========================================================================= */
 
 static int VB_StartsWith(const char *s, const char *prefix) {
@@ -151,11 +194,8 @@ static int VB_ClassInFamily(Class cls, const char *key) {
 }
 
 /* ========================================================================= */
-/* E. App Group → Documents（SenPlayer 的做法）
- *
- * 返回 Documents 而不是 tmp：SwiftData / CoreData 的库文件落在这里，
- * tmp 会被系统在空间紧张时清掉。
- * ========================================================================= */
+/* E. App Group -> Documents（SenPlayer 的做法）                              */
+/* ========================================================================= */
 
 typedef id (*VB_msgSend_u_u)(id, SEL, NSUInteger, NSUInteger);
 typedef id (*VB_msgSend_0)(id, SEL);
@@ -164,62 +204,40 @@ static id VB_AppGroupURL(id self, SEL _cmd, id groupID) {
     id urls, url;
 
     if (!groupID) return 0;
-    /* 只处理字符串型 group id */
-    if (!objc_msgSend(groupID, sel_registerName("isKindOfClass:"),
-                      (id)objc_getClass("NSString"))) {
-        return 0;
-    }
 
     urls = ((VB_msgSend_u_u)objc_msgSend)(
         self, sel_registerName("URLsForDirectory:inDomains:"),
         (NSUInteger)VB_NS_DOCUMENT_DIRECTORY, (NSUInteger)VB_NS_USER_DOMAIN_MASK);
     if (urls) {
         url = ((VB_msgSend_0)objc_msgSend)(urls, sel_registerName("lastObject"));
-        if (url) {
-            VB_Log("containerURLForSecurityApplicationGroupIdentifier: -> Documents");
-            return url;
-        }
+        if (url) return url;
     }
-
-    url = ((VB_msgSend_0)objc_msgSend)(self, sel_registerName("temporaryDirectory"));
-    VB_Log("containerURLForSecurityApplicationGroupIdentifier: -> tmp (fallback)");
-    return url;
+    return ((VB_msgSend_0)objc_msgSend)(self, sel_registerName("temporaryDirectory"));
 }
 
 /* ========================================================================= */
-/* E2. -[NSUserDefaults initWithSuiteName:] 兜底
- *
- * Vidora 可能通过 group.date.wwmm.vidora 读写共享配置。自签时该 group
- * 不存在，拿到的是空域 → 设置存不住 / 崩溃。
- * 处理：group.* 一律回落 standardUserDefaults。
- *
- * ★ 必须保存原 IMP，绝不能 objc_msgSend(self, _cmd, suite) —— 会无限递归。
- * ========================================================================= */
+/* E2. -[NSUserDefaults initWithSuiteName:]                                  */
+/* ========================================================================= */
 
 typedef id (*VB_initWithSuiteName_t)(id, SEL, id);
 static VB_initWithSuiteName_t g_origInitWithSuiteName = 0;
 
 static id VB_initWithSuiteName(id self, SEL _cmd, id suite) {
     const char *s = 0;
-    if (suite) {
-        s = (const char *)objc_msgSend(suite, sel_registerName("UTF8String"));
-    }
+    id cls;
+    if (suite) s = (const char *)objc_msgSend(suite, sel_registerName("UTF8String"));
     if (s && VB_StartsWith(s, "group.")) {
-        VB_Log("initWithSuiteName:group.* -> standardUserDefaults");
-        id cls = objc_getClass("NSUserDefaults");
+        cls = objc_getClass("NSUserDefaults");
         return cls ? objc_msgSend(cls, sel_registerName("standardUserDefaults")) : 0;
     }
-    if (g_origInitWithSuiteName) {
-        return g_origInitWithSuiteName(self, _cmd, suite);
-    }
-    id cls = objc_getClass("NSUserDefaults");
+    if (g_origInitWithSuiteName) return g_origInitWithSuiteName(self, _cmd, suite);
+    cls = objc_getClass("NSUserDefaults");
     return cls ? objc_msgSend(cls, sel_registerName("standardUserDefaults")) : 0;
 }
 
 /* ========================================================================= */
-/* C. UserDefaults 家族键（Vidora 的 Pro 状态不在 UserDefaults，
- *    这一层是给设置项兜底，保持无害）
- * ========================================================================= */
+/* C. UserDefaults 家族键                                                     */
+/* ========================================================================= */
 
 static int VB_IsProKey(id key) {
     static const char *keys[] = {
@@ -230,9 +248,7 @@ static int VB_IsProKey(id key) {
     if (!key) return 0;
     s = (const char *)objc_msgSend(key, sel_registerName("UTF8String"));
     if (!s) return 0;
-    for (i = 0; i < 7; i++) {
-        if (VB_ContainsCI(s, keys[i])) return 1;
-    }
+    for (i = 0; i < 7; i++) if (VB_ContainsCI(s, keys[i])) return 1;
     return 0;
 }
 
@@ -280,21 +296,27 @@ static void VB_InstallDefaults(void) {
 }
 
 /* ========================================================================= */
-/* 入口                                                                      */
+/* 真正的安装（ObjC 就绪后才调）                                              */
 /* ========================================================================= */
 
 int vb_install(void) {
     int n = 0;
+    Class fm;
 
-    /* E. App Group -> Documents */
-    Class fm = objc_getClass("NSFileManager");
+    if (!vb_objc_ready()) {
+        vb_puts("objc not ready, abort install");
+        return -1;
+    }
+
+    fm = objc_getClass("NSFileManager");
     if (fm && VB_Hook(fm, "containerURLForSecurityApplicationGroupIdentifier:",
                       (void *)VB_AppGroupURL)) {
         n++;
-        VB_Log("hooked -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]");
+        vb_puts("hooked -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]");
+    } else {
+        vb_puts("(skip) NSFileManager app group");
     }
 
-    /* E2. NSUserDefaults initWithSuiteName: 兜底（必须保存原 IMP） */
     {
         Class ud = objc_getClass("NSUserDefaults");
         SEL sel = sel_registerName("initWithSuiteName:");
@@ -303,27 +325,48 @@ int vb_install(void) {
             g_origInitWithSuiteName = (VB_initWithSuiteName_t)method_getImplementation(m);
             method_setImplementation(m, (void *)VB_initWithSuiteName);
             n++;
-            VB_Log("hooked -[NSUserDefaults initWithSuiteName:]");
+            vb_puts("hooked -[NSUserDefaults initWithSuiteName:]");
+        } else {
+            vb_puts("(skip) NSUserDefaults initWithSuiteName:");
         }
     }
 
     VB_InstallDefaults();
-    VB_Log("install done");
+    vb_puts("install done");
     return n;
 }
 
-int vb_version(void) { return 0x010008; }
+int vb_version(void) { return 0x010009; }
 
 /* ========================================================================= */
-/* ★ 必须的自动入口
+/* 延后安装：等 ObjC 就绪                                                    */
+/* ========================================================================= */
+
+/*
+ * 不能在 constructor 里直接调 vb_install()（实测崩在 stringWithUTF8String）。
  *
- * dylib 被 dyld 加载后不会自动调 vb_install() —— 纯 C 没有 +load。
- * 必须靠 constructor 段（__mod_init_func）让 dyld 在加载时调用。
+ * 做法：
+ *   1. constructor 只做纯 C 的事，把任务投到主队列
+ *   2. 主队列的 block 在主线程 runloop 起来后执行，此时 ObjC 一定就绪
+ *   3. 万一 dispatch 也不可用（极早期），退化为「什么都不做」而不是崩
  *
- * 之前所有版本的 hook 都是空转，就是因为漏了这个：没有 constructor，
- * 也没有任何地方调 vb_install()，整个 dylib 等于没装。
- * ========================================================================= */
+ * 用 dispatch_async 而不是 dispatch_sync：constructor 阶段主队列一定在忙，
+ * sync 会死锁。
+ */
 __attribute__((constructor(101)))
 static void vb_ctor(void) {
-    vb_install();
+    void *q;
+
+    vb_puts("ctor entered");           /* 纯 C，安全 */
+
+    q = dispatch_get_main_queue();
+    if (!q) {
+        vb_puts("no main queue, skip");
+        return;
+    }
+
+    dispatch_async(q, ^{
+        vb_puts("deferred install start");
+        vb_install();
+    });
 }

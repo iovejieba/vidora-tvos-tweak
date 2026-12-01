@@ -52,12 +52,14 @@ jobs:
             -fuse-ld=lld \
             -dynamiclib \
             -O2 \
+            -fblocks \
             -fno-sanitize=all \
             -Wno-nullability-completeness \
             -Wno-macro-redefined \
             -o build/VidoraBypass.dylib \
             src/VidoraBypass.c \
             -framework Foundation \
+            -framework CoreFoundation \
             -lobjc \
             -Wl,-install_name,@rpath/VidoraBypass.dylib \
             -Wl,-undefined,dynamic_lookup
