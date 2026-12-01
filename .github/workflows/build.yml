@@ -1,58 +1,74 @@
-name: build
+name: build dylib (linux cross)
 
-# 免费账号跑不了 macos-* runner（秒取消，steps: 0），所以全部在 ubuntu 上交叉编译。
-# 静态库不经过链接器，直接绕开 zig 的 "unable to find libSystem system library"。
+# 官方免费账号跑不了 macos-* runner（秒取消，steps: 0），所以 Linux 交叉编译。
+#
+# 关键：用 clang + lld，**不要 zig**。
+#   zig 的 Windows 构建产出的 dylib 虽然头是对的，但 __LINKEDIT 里
+#   rebase/bind/lazy 流的偏移是错的（lazy_bind_off 指向字符串池），
+#   dyld 加载时报 "bad bind opcode 0x00"。
+#   clang + lld 走标准 Mach-O 后端，这些流是正规产出的。
+#
+# SDK 用 theos/sdks 的 AppleTVOS12.4.sdk（仓库最高只到 12.4），
+# 但补丁只用 POSIX + ObjC runtime + dyld API，tvOS 9 起就有，
+# 所以 -mappletvos-version-min=12.0 链接出的 dylib 能加载在 tvOS 18 上。
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-  pull_request:
   workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - '.github/workflows/build.yml'
 
 jobs:
-  static-lib:
+  dylib:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取 zig 0.13
+      - name: Install toolchain
         run: |
-          curl -sSL -o zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm lld python3 curl xz-utils
 
-      - name: 取 theos/sdks 的 AppleTVOS12.4.sdk（稀疏检出）
+      - name: Fetch tvOS SDK
         run: |
-          git clone --filter=blob:none --no-checkout --depth 1 https://github.com/theos/sdks.git /tmp/sdks-repo
-          cd /tmp/sdks-repo
-          git sparse-checkout init --cone
-          git sparse-checkout set AppleTVOS12.4.sdk
-          git checkout
-          mkdir -p "$GITHUB_WORKSPACE/sdks"
-          mv AppleTVOS12.4.sdk "$GITHUB_WORKSPACE/sdks/"
+          set -eux
+          curl -L --retry 5 --retry-delay 3 -o sdks.tar.gz \
+            https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
+          tar xzf sdks.tar.gz
+          ls -d sdks-master/AppleTVOS*.sdk | sort -V
 
-      - name: 编译静态库 + 校验
+      - name: Compile dylib
         run: |
-          ZIG="$PWD/zig-linux-x86_64-0.13.0/zig" \
-          SDK="$PWD/sdks/AppleTVOS12.4.sdk" \
-          OUT="$PWD/build" \
-          bash scripts/build_static.sh
+          set -eux
+          SDK=$(ls -d sdks-master/AppleTVOS*.sdk | sort -V | tail -1)
+          echo "using SDK: $SDK"
+          mkdir -p build
 
-      - name: 校验 dylib 源也能编过（不做链接，只保证编译层不烂）
-        run: |
-          SDK="$PWD/sdks/AppleTVOS12.4.sdk"
-          # 需要 -F 指到 Frameworks，否则 Foundation/Foundation.h 找不到
-          ./zig-linux-x86_64-0.13.0/zig cc -target aarch64-tvos.15.0 \
+          clang \
+            -target arm64-apple-tvos12.0 \
             -isysroot "$SDK" \
-            -I"$SDK/usr/include" \
-            -F"$SDK/System/Library/Frameworks" \
-            -fobjc-arc -O2 -Wno-unused-function -Wno-nullability-completeness \
-            -c -o /tmp/vbmm.o src/VidoraBypass.mm
-          echo "objc 版本编译通过"
+            -fuse-ld=lld \
+            -dynamiclib \
+            -O2 \
+            -fno-sanitize=all \
+            -Wno-nullability-completeness \
+            -Wno-macro-redefined \
+            -o build/VidoraBypass.dylib \
+            src/VidoraBypass.c \
+            -framework Foundation \
+            -lobjc \
+            -Wl,-install_name,@rpath/VidoraBypass.dylib \
+            -Wl,-undefined,dynamic_lookup
+
+          ls -la build/VidoraBypass.dylib
+
+      - name: Verify Mach-O + dyld streams
+        run: python3 scripts/verify_dylib.py build/VidoraBypass.dylib
 
       - uses: actions/upload-artifact@v4
         with:
-          name: libVidoraBypass.a
-          path: build/lib/libVidoraBypass.a
+          name: VidoraBypass.dylib
+          path: build/VidoraBypass.dylib
           if-no-files-found: error
