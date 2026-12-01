@@ -1,29 +1,33 @@
 //
-//  VidoraBypassMem.mm — 全路径可写性矩阵
+//  VidoraBypassMem.mm — 全路径可写性矩阵（位掩码版）
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  已确证（GG 包，运行时测，可信）
+//  上一版的错误
 //  ═══════════════════════════════════════════════════════════════════════
-//    GG → 0xAABB0601：App 正常跑 4 秒后，Documents 根目录写文件**依然失败**
-//    栈：__26+[VidoraBypassLoader load]_block_invoke ← dispatch_main_queue
-//    ⇒ 不是 +load 时机问题，是沙盒本身
+//    按顺序测、遇第一个失败就崩 ⇒ 一次只能知道「最靠前的那个不行」，
+//    后面的路径测都没测。要拿全矩阵得跑 8 次，纯浪费。
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  本版：10 秒后逐个测所有候选目录，每个失败点一个地址
+//  本版：位掩码，一次拿全
 //  ═══════════════════════════════════════════════════════════════════════
-//    0xAABB0701  NSDocumentDirectory
-//    0xAABB0702  NSLibraryDirectory
-//    0xAABB0703  NSCachesDirectory
-//    0xAABB0704  NSApplicationSupportDirectory
-//    0xAABB0705  NSTemporaryDirectory
-//    0xAABB0706  NSHomeDirectory
-//    0xAABB0707  group container（走 hook）
-//    0xAABB0708  group container 的真实系统返回值（绕过 hook 直接调 OS）
+//    地址固定 0xAABB0800，低 8 位是结果位图：
 //
-//    0xAABB0700  全部可写
+//      bit0  NSDocumentDirectory        可写
+//      bit1  NSLibraryDirectory         可写
+//      bit2  NSCachesDirectory          可写
+//      bit3  NSApplicationSupportDirectory 可写
+//      bit4  NSTemporaryDirectory       可写
+//      bit5  NSHomeDirectory            可写
+//      bit6  group container（走 hook）  可写
+//      bit7  系统真实 group container 非 nil
 //
-//  另外：每个路径的“能建目录但写不了文件”和“根本拿不到路径”不区分，
-//  统一记为该路径失败 —— 反正都是不能用。
+//    读法示例：
+//      0xAABB08FF → 全可写（最理想）
+//      0xAABB08E0 → 只有临时目录/Home/group 可用
+//      0xAABB0860 → 只有 Home + group
+//      0xAABB0800 → 全不可写
+//
+//    崩溃地址在 ips 的 exception.subtype 里直接可读，不用换算。
 //
 
 #import <Foundation/Foundation.h>
@@ -55,6 +59,8 @@ static id VBNilCK0(id self, SEL _cmd) { return nil; }
 static id VBNilCK1(id self, SEL _cmd, id a) { return nil; }
 static id VBNilPF2(id self, SEL _cmd, id a, id b) { return nil; }
 
+static IMP g_realAppGroupIMP = NULL;
+
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
@@ -78,14 +84,12 @@ static id VBInitWithSuiteName(id self, SEL _cmd, NSString *suite) {
 // 路径可写性
 // ===========================================================================
 static BOOL VBPathWritable(NSString *dir) {
-    if (!dir || dir.length == 0) return NO;
+    if (![dir isKindOfClass:[NSString class]] || dir.length == 0) return NO;
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL isDir = NO;
-    if (![fm fileExistsAtPath:dir isDirectory:&isDir]) {
-        // 不存在就试着建
-        NSError *e = nil;
+    if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
         if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
-                            attributes:nil error:&e]) {
+                            attributes:nil error:NULL]) {
             return NO;
         }
     }
@@ -100,11 +104,6 @@ static NSString *VBDir(NSSearchPathDirectory d) {
     return [NSSearchPathForDirectoriesInDomains(d, NSUserDomainMask, YES) lastObject];
 }
 
-// 绕过 hook 直接问系统（检查 hook 是否掩盖了真实结果）
-// 注：没有可靠方式取回被替换的 IMP，改用「临时还原—调用—再装回」。
-static BOOL g_hookInstalled = NO;
-static IMP g_realAppGroupIMP = NULL;
-
 static id VBRealGroupURL(NSString *gid) {
     Class fm = objc_getClass("NSFileManager");
     if (!fm || !g_realAppGroupIMP) return nil;
@@ -112,47 +111,31 @@ static id VBRealGroupURL(NSString *gid) {
     Method m = class_getInstanceMethod(fm, sel);
     if (!m) return nil;
     IMP cur = method_getImplementation(m);
-    method_setImplementation(m, g_realAppGroupIMP);      // 临时还原
+    method_setImplementation(m, g_realAppGroupIMP);       // 临时还原
     id r = ((id (*)(id, SEL, NSString *))g_realAppGroupIMP)([fm defaultManager], sel, gid);
-    method_setImplementation(m, cur);                     // 装回
+    method_setImplementation(m, cur);                      // 装回
     return r;
 }
 
 static void VBRuntimePathMatrix(void) {
+    uint64_t bits = 0;
+
+    if (VBPathWritable(VBDir(NSDocumentDirectory)))            bits |= (1u << 0);
+    if (VBPathWritable(VBDir(NSLibraryDirectory)))             bits |= (1u << 1);
+    if (VBPathWritable(VBDir(NSCachesDirectory)))              bits |= (1u << 2);
+    if (VBPathWritable(VBDir(NSApplicationSupportDirectory)))  bits |= (1u << 3);
+    if (VBPathWritable(NSTemporaryDirectory()))                bits |= (1u << 4);
+    if (VBPathWritable(NSHomeDirectory()))                     bits |= (1u << 5);
+
     NSFileManager *fm = [NSFileManager defaultManager];
-
-    if (!VBPathWritable(VBDir(NSDocumentDirectory)))
-        VBCrash(0xAABB0701ULL);
-
-    if (!VBPathWritable(VBDir(NSLibraryDirectory)))
-        VBCrash(0xAABB0702ULL);
-
-    if (!VBPathWritable(VBDir(NSCachesDirectory)))
-        VBCrash(0xAABB0703ULL);
-
-    if (!VBPathWritable(VBDir(NSApplicationSupportDirectory)))
-        VBCrash(0xAABB0704ULL);
-
-    if (!VBPathWritable(NSTemporaryDirectory()))
-        VBCrash(0xAABB0705ULL);
-
-    if (!VBPathWritable(NSHomeDirectory()))
-        VBCrash(0xAABB0706ULL);
-
-    // group container（走 hook → Documents）
     NSURL *grp = [fm containerURLForSecurityApplicationGroupIdentifier:
                   @"group.date.wwmm.vidora"];
-    if (!grp || !VBPathWritable(grp.path))
-        VBCrash(0xAABB0707ULL);
+    if (grp && VBPathWritable(grp.path))                        bits |= (1u << 6);
 
-    // 绕过 hook，看系统对这个 group 的真实返回值
     id real = VBRealGroupURL(@"group.date.wwmm.vidora");
-    if (real == nil) {
-        // 系统确实拿不到 group container —— 这是自签的正常表现
-        VBCrash(0xAABB0708ULL);
-    }
+    if (real != nil)                                           bits |= (1u << 7);
 
-    VBCrash(0xAABB0700ULL);
+    VBCrash(0xAABB0800ULL | bits);
 }
 
 static void VBInstallAll(void) {
@@ -169,9 +152,8 @@ static void VBInstallAll(void) {
         SEL gsel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
         Method gm = class_getInstanceMethod(fm, gsel);
         if (gm) {
-            g_realAppGroupIMP = method_getImplementation(gm);   // 先存原实现
+            g_realAppGroupIMP = method_getImplementation(gm);
             method_setImplementation(gm, (IMP)VBAppGroupURL);
-            g_hookInstalled = YES;
         }
     }
 
@@ -193,7 +175,7 @@ int vb_install(void) {
     @autoreleasepool { VBInstallAll(); }
     return 0;
 }
-int vb_version(void) { return 0x0E0000; }
+int vb_version(void) { return 0x0F0000; }
 
 @implementation VidoraBypassLoader
 
@@ -201,7 +183,6 @@ int vb_version(void) { return 0x0E0000; }
     @autoreleasepool {
         VBInstallAll();
 
-        // 10 秒后测（App 已完全启动）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             VBRuntimePathMatrix();
