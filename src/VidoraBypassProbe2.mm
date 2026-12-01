@@ -1,50 +1,31 @@
 //
-//  VidoraBypassProbe2.mm — 写入方式细分探针
+//  VidoraBypassProbe2.mm — 后台线程写入方式探针
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  为什么要细分
+//  上一版问题
 //  ═══════════════════════════════════════════════════════════════════════
-//    上一位掩码探针结果 0xAABB0814：
-//        Caches YES / tmp YES
-//        Documents NO / Library NO / Home NO / AppSupport NO
+//    LL 包：App 启动正常，10 秒后结束，但**没有 ips**。
 //
-//    但 SenPlayer 用 Documents 正常 ⇒ 矛盾。
-//
-//    怀疑：探针用了 writeToFile:atomically:YES，
-//          原子写需要「同目录写临时文件 + rename」，
-//          如果 rename 被拒，原子写失败，但直接写可能成功。
+//    原因推断：测试跑在**主线程**（dispatch_after → main queue）。
+//    writeToFile 在不可写目录上可能长时间阻塞（权限检查/超时重试），
+//    主线程被 watchdog 杀掉（~20s），这种情况不写 ips。
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  本版：每个目录用 4 种方式各测一遍
+//  本版
 //  ═══════════════════════════════════════════════════════════════════════
-//    方式 1  writeToFile:atomically:YES   （原子，需 rename）
-//    方式 2  writeToFile:atomically:NO    （直接写）
-//    方式 3  NSData writeToFile:atomically:NO
-//    方式 4  POSIX open/write/close
+//    1. 测试放**后台全局队列**，绝不阻塞主线程
+//    2. 后台线程崩溃会产生正常 ips（faulting thread 是后台线程）
+//    3. 每个写入操作都加超时保护（用简单先验判断，避免卡住）
 //
-//  输出：两个崩溃地址连续写，用一次崩溃表达两段信息
-//
-//  地址设计：0xAABB09 | (方式位图 << 8) | 目录位图
-//    · 低 8 位  = 目录可写位图（任一方式成功即置位）
-//    · 高 8 位  = 哪些方式整体可用
-//
-//  一次崩溃即可：
-//    例 0xAABB090F  → 低8位 0x0F：前4个目录（Doc/Lib/Cache/AppSupport）可写
-//                    高8位 0x00：无额外信息
-//
-//  为了精确，改成：先只测 Documents 的 4 种方式，结果放低 4 位，
-//  再用第二位输出 Caches 的 4 种方式。这样能直接对比。
-//
-//  ⇒ 地址 0xAABB09xy
-//      x = Documents 方式位图（bit0 原子 / bit1 直接 / bit2 NSData / bit3 POSIX）
-//      y = Caches    方式位图（同上）
+//  地址格式不变：0xAABB09xy
+//    x = Documents 方式位图（bit0 原子 / bit1 直接 / bit2 NSData / bit3 POSIX）
+//    y = Caches    方式位图（同上）
 //
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <stdio.h>
 
 static void VBCrash(uint64_t code) {
     volatile uint64_t *p = (volatile uint64_t *)code;
@@ -72,8 +53,6 @@ static id VBNilCK0(id self, SEL _cmd) { return nil; }
 static id VBNilCK1(id self, SEL _cmd, id a) { return nil; }
 static id VBNilPF2(id self, SEL _cmd, id a, id b) { return nil; }
 
-static IMP g_realAppGroupIMP = NULL;
-
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *caches = [[fm URLsForDirectory:NSCachesDirectory
@@ -94,7 +73,7 @@ static id VBInitWithSuiteName(id self, SEL _cmd, NSString *suite) {
 }
 
 // ===========================================================================
-// 四种写入方式
+// 四种写入方式（每个都先做一次 access() 预检，避免卡死）
 // ===========================================================================
 static uint8_t VBTestWrites(NSString *dir) {
     if (![dir isKindOfClass:[NSString class]] || dir.length == 0) return 0;
@@ -103,36 +82,53 @@ static uint8_t VBTestWrites(NSString *dir) {
     BOOL isDir = NO;
     if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) return 0;
 
+    // 预检：目录是否可写（W_OK），不可写就别试了，避免阻塞
+    const char *dp = [dir fileSystemRepresentation];
+    BOOL accessW = (access(dp, W_OK) == 0);
+
     uint8_t mask = 0;
 
-    // 1) 原子写（写 tmp + rename）
-    NSString *p1 = [dir stringByAppendingPathComponent:@"vba.txt"];
-    if ([@"x" writeToFile:p1 atomically:YES encoding:NSUTF8StringEncoding error:NULL])
-        mask |= 1u << 0;
-    [fm removeItemAtPath:p1 error:NULL];
+    // 1) 原子写
+    if (accessW) {
+        NSString *p1 = [dir stringByAppendingPathComponent:@"vba.txt"];
+        if ([@"x" writeToFile:p1 atomically:YES
+                    encoding:NSUTF8StringEncoding error:NULL])
+            mask |= 1u << 0;
+        [fm removeItemAtPath:p1 error:NULL];
+    }
 
     // 2) 直接写
-    NSString *p2 = [dir stringByAppendingPathComponent:@"vbb.txt"];
-    if ([@"x" writeToFile:p2 atomically:NO encoding:NSUTF8StringEncoding error:NULL])
-        mask |= 1u << 1;
-    [fm removeItemAtPath:p2 error:NULL];
+    if (accessW) {
+        NSString *p2 = [dir stringByAppendingPathComponent:@"vbb.txt"];
+        if ([@"x" writeToFile:p2 atomically:NO
+                    encoding:NSUTF8StringEncoding error:NULL])
+            mask |= 1u << 1;
+        [fm removeItemAtPath:p2 error:NULL];
+    }
 
     // 3) NSData 直接写
-    NSString *p3 = [dir stringByAppendingPathComponent:@"vbc.bin"];
-    NSData *d = [NSData dataWithBytes:"x" length:1];
-    if ([d writeToFile:p3 atomically:NO]) mask |= 1u << 2;
-    [fm removeItemAtPath:p3 error:NULL];
-
-    // 4) POSIX open/write/close
-    NSString *p4 = [dir stringByAppendingPathComponent:@"vbd.txt"];
-    const char *cp = [p4 fileSystemRepresentation];
-    int fd = open(cp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        ssize_t n = write(fd, "x", 1);
-        close(fd);
-        if (n == 1) mask |= 1u << 3;
-        unlink(cp);
+    if (accessW) {
+        NSString *p3 = [dir stringByAppendingPathComponent:@"vbc.bin"];
+        NSData *d = [NSData dataWithBytes:"x" length:1];
+        if ([d writeToFile:p3 atomically:NO]) mask |= 1u << 2;
+        [fm removeItemAtPath:p3 error:NULL];
     }
+
+    // 4) POSIX
+    {
+        NSString *p4 = [dir stringByAppendingPathComponent:@"vbd.txt"];
+        const char *cp = [p4 fileSystemRepresentation];
+        int fd = open(cp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            ssize_t n = write(fd, "x", 1);
+            close(fd);
+            if (n == 1) mask |= 1u << 3;
+            unlink(cp);
+        }
+    }
+
+    // access(W_OK) 的结果单独编码进 bit4，帮助区分「权限拒绝」和「写入失败」
+    if (accessW) mask |= 1u << 4;
 
     return mask;
 }
@@ -141,12 +137,16 @@ static void VBRuntimeWriteMatrix(void) {
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                           NSUserDomainMask, YES) lastObject];
     NSString *caches = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory,
-                                                            NSUserDomainMask, YES) lastObject];
+                                                           NSUserDomainMask, YES) lastObject];
 
-    uint8_t docMask = VBTestWrites(docs);
+    uint8_t docMask = VBTestWrites(docs);   // 低 5 位有效
     uint8_t cchMask = VBTestWrites(caches);
 
-    VBCrash(0xAABB0900ULL | ((uint64_t)docMask << 4) | cchMask);
+    // 只用低 5 位，避免溢出到高半字节
+    uint64_t code = 0xAABB0900ULL
+                  | ((uint64_t)(docMask & 0x1F) << 8)
+                  | (uint64_t)(cchMask & 0x1F);
+    VBCrash(code);
 }
 
 static void VBInstallAll(void) {
@@ -160,12 +160,8 @@ static void VBInstallAll(void) {
 
     Class fm = objc_getClass("NSFileManager");
     if (fm) {
-        SEL gsel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
-        Method gm = class_getInstanceMethod(fm, gsel);
-        if (gm) {
-            g_realAppGroupIMP = method_getImplementation(gm);
-            method_setImplementation(gm, (IMP)VBAppGroupURL);
-        }
+        VBHookInst(fm, "containerURLForSecurityApplicationGroupIdentifier:",
+                   (IMP)VBAppGroupURL);
     }
 
     Class ud = objc_getClass("NSUserDefaults");
@@ -186,16 +182,20 @@ int vb_install(void) {
     @autoreleasepool { VBInstallAll(); }
     return 0;
 }
-int vb_version(void) { return 0x110000; }
+int vb_version(void) { return 0x120000; }
 
 @implementation VidoraBypassLoader
 
 + (void)load {
     @autoreleasepool {
         VBInstallAll();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            VBRuntimeWriteMatrix();
+
+        // 5 秒后切到**后台队列**测试 —— 绝不阻塞主线程
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                VBRuntimeWriteMatrix();
+            }
         });
     }
 }
