@@ -238,6 +238,14 @@ static void VBInstallAll(void) {
 // 但为了最稳，仍然先投一次主队列，再同步装一遍（幂等，重复无害）。
 // ===========================================================================
 
+// 导出符号，供 CI 的 verify_dylib.py 校验存在性
+int vb_install(void) {
+    @autoreleasepool { VBInstallAll(); }
+    return 0;
+}
+
+int vb_version(void) { return 0x01000A; }
+
 __attribute__((constructor(101)))
 static void VBCtor(void) {
     @autoreleasepool {
