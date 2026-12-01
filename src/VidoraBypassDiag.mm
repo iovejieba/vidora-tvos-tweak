@@ -179,6 +179,13 @@ static void VBDiagnose(void) {
 @interface VidoraBypassLoader : NSObject
 @end
 
+// 导出符号（CI 的 verify_dylib.py 会检查）
+int vb_install(void) {
+    @autoreleasepool { VBInstallAll(); }
+    return 0;
+}
+int vb_version(void) { return 0x020000; }
+
 @implementation VidoraBypassLoader
 
 + (void)load {
