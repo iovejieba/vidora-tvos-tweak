@@ -1,30 +1,38 @@
 //
-//  VidoraBypassMem.mm — 五层（修 E2 引用计数）
+//  VidoraBypassMem.mm — 五层 + 延迟磁盘探测
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  演进（ips 支撑）
+//  背景
 //  ═══════════════════════════════════════════════════════════════════════
-//    ... V 包 → 崩 CKSyncEngine.init（B/C 层副作用）
-//    X 包 → 跳过 sub_10024FF28 后，**App 首次跑进 CFRunLoop**！
-//           崩在 +[NSUserDefaults standardUserDefaults]
-//           ← objc_retain_x8 → KERN_INVALID_ADDRESS
+//    Y 包（四容器内存库 + 五层 hook + 跳过同步）→ 启动成功、会员生效
+//    Z 包（还原磁盘库，其余一致）        → 闪退，且**没有生成 ips**
 //
-//  ⇒ 根因：E2 层 VBInitWithSuiteName 直接返回 standardUserDefaults 单例，
-//    但 init 系列方法要求返回 **+1 引用**（ARC 语义）。
-//    调用方按 +1 释放 → 单例引用计数失衡 → objc_retain 拿到已释放内存。
+//  "没有 ips" 常见于主线程被 watchdog 杀掉（黑屏 ~20s 后自退），
+//  也可能崩在极早期。
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  修复
+//  本包要回答的问题
 //  ═══════════════════════════════════════════════════════════════════════
-//    group.* 的 suite 改用 sharedUserDefaults 并显式 retain，
-//    满足 init 的 +1 契约：return [[NSUserDefaults standardUserDefaults] retain];
+//    「App 跑起来之后再写磁盘，是否能成功？」
+//      · 能 → 说明失败是「时机过早」，可以做延迟持久化
+//      · 不能 → 磁盘路径确实不可用，内存是唯一解
 //
-//    （在 ARC 下用 objc_retain 显式 +1）
+//  做法：容器仍用内存库（保证能启动），
+//        启动 3 秒后在主队列做磁盘写入测试，结果用崩溃地址回传：
+//
+//      0xAABB0101  写 Documents 失败
+//      0xAABB0102  Library/Application Support 建/写失败
+//      0xAABB0103  建 Vidora.store 失败
+//      （都不崩 = 全部成功，App 继续运行）
 //
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
+
+static void VBCrash(uint64_t code) {
+    volatile uint64_t *p = (volatile uint64_t *)code;
+    *p = 1;
+}
 
 // ===========================================================================
 // 钩子工具
@@ -51,20 +59,15 @@ static BOOL VBHookClass(Class cls, const char *selName, IMP newImp) {
 }
 
 // ===========================================================================
-// B/C. CKContainer → nil
+// B/C/D 层
 // ===========================================================================
 
 static id VBNilCK0(id self, SEL _cmd) { return nil; }
 static id VBNilCK1(id self, SEL _cmd, id a) { return nil; }
-
-// ===========================================================================
-// D. PFCloudKitContainerProvider → nil
-// ===========================================================================
-
 static id VBNilPF2(id self, SEL _cmd, id a, id b) { return nil; }
 
 // ===========================================================================
-// E. App Group → Documents
+// E 层：App Group -> Documents
 // ===========================================================================
 
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
@@ -90,12 +93,7 @@ static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
 }
 
 // ===========================================================================
-// E2. initWithSuiteName: — 修 +1 引用契约
-//
-//  init 系列必须返回 +1 引用。standardUserDefaults 是单例，
-//  直接返回会让调用方多 release 一次 → 单例被释放 → 后续 objc_retain 崩。
-//
-//  这里显式 retain 再返回，满足契约。
+// E2 层：initWithSuiteName:（+1 引用契约）
 // ===========================================================================
 
 typedef id (*VBInitSuiteFn)(id, SEL, NSString *);
@@ -108,6 +106,50 @@ static id VBInitWithSuiteName(id self, SEL _cmd, NSString *suite) {
     }
     if (g_origInitSuite) return g_origInitSuite(self, _cmd, suite);
     return nil;
+}
+
+// ===========================================================================
+// 延迟磁盘探测：App 跑起来之后再做
+// ===========================================================================
+
+static void VBPostLaunchDiskTest(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *err = nil;
+
+    NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
+                             inDomains:NSUserDomainMask] lastObject];
+    if (!docs) VBCrash(0xAABB0101ULL);
+
+    // 1) Documents 直接写
+    NSString *t1 = [docs.path stringByAppendingPathComponent:@"vbprobe.doc"];
+    if (![@"x" writeToFile:t1 atomically:YES
+                  encoding:NSUTF8StringEncoding error:&err]) {
+        VBCrash(0xAABB0101ULL);
+    }
+    [fm removeItemAtPath:t1 error:NULL];
+
+    // 2) Library/Application Support 建目录 + 写
+    NSURL *support = [docs URLByAppendingPathComponent:@"Library/Application Support"
+                                           isDirectory:YES];
+    if (![fm createDirectoryAtURL:support withIntermediateDirectories:YES
+                       attributes:nil error:&err]) {
+        VBCrash(0xAABB0102ULL);
+    }
+    NSString *t2 = [support.path stringByAppendingPathComponent:@"vbprobe.supp"];
+    if (![@"x" writeToFile:t2 atomically:YES
+                  encoding:NSUTF8StringEncoding error:&err]) {
+        VBCrash(0xAABB0102ULL);
+    }
+    [fm removeItemAtPath:t2 error:NULL];
+
+    // 3) 在 support 下建一个 .store 命名文件（模拟 SwiftData）
+    NSString *store = [support.path stringByAppendingPathComponent:@"Vidora.store"];
+    if (![fm createFileAtPath:store contents:[NSData data] attributes:nil]) {
+        VBCrash(0xAABB0103ULL);
+    }
+    [fm removeItemAtPath:store error:NULL];
+
+    // 全部成功 → 不崩，App 继续跑
 }
 
 // ===========================================================================
@@ -150,13 +192,20 @@ int vb_install(void) {
     @autoreleasepool { VBInstallAll(); }
     return 0;
 }
-int vb_version(void) { return 0x060000; }
+int vb_version(void) { return 0x070000; }
 
 @implementation VidoraBypassLoader
 
 + (void)load {
     @autoreleasepool {
         VBInstallAll();
+
+        // App 跑起来 3 秒后测磁盘：模拟「进入程序后再持久化」
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            VBPostLaunchDiskTest();
+        });
     }
 }
 
