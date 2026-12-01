@@ -216,8 +216,9 @@ def main():
         fails.append("load command 链断裂")
 
     print("  platform=%s" % {1: "macOS", 2: "iOS", 3: "tvOS", 4: "watchOS"}.get(platform, platform))
-    if platform != 3:
-        fails.append("platform 不是 tvOS(3)")
+    # 允许 tvOS(3) 与 iOS(2)：同一套 dylib 源码两平台通用
+    if platform not in (2, 3):
+        fails.append("platform 不是 tvOS(3) 或 iOS(2)，实际 %s" % platform)
     print("  install_name=%s" % idname)
     if idname and "VidoraBypass" not in idname:
         warns.append("install_name 不含 VidoraBypass")
