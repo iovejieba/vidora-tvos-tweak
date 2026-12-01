@@ -1,42 +1,32 @@
 //
-//  VidoraBypassMem.mm — 全路径可写性矩阵（位掩码版）
+//  VidoraBypassMem.mm — E 层改用 NSCachesDirectory
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  上一版的错误
+//  位掩码探针实测（II 包，ips: 0xAABB0814 = 0b00010100）
 //  ═══════════════════════════════════════════════════════════════════════
-//    按顺序测、遇第一个失败就崩 ⇒ 一次只能知道「最靠前的那个不行」，
-//    后面的路径测都没测。要拿全矩阵得跑 8 次，纯浪费。
+//    bit0  NSDocumentDirectory              ❌
+//    bit1  NSLibraryDirectory               ❌
+//    bit2  NSCachesDirectory                ✅
+//    bit3  NSApplicationSupportDirectory    ❌
+//    bit4  NSTemporaryDirectory             ✅
+//    bit5  NSHomeDirectory                  ❌
+//    bit6  group container (hook 返回 Documents) ❌
+//    bit7  系统真实 group container          nil
+//
+//  ⇒ 根因：自签 App 的沙盒里只有 Caches 和 tmp 可写，
+//    Documents / Library / Home / Application Support 全部不可写。
+//
+//  ⇒ 之前 E 层把 group container 指到 Documents，SwiftData 必然建不了 store。
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  本版：位掩码，一次拿全
+//  本版
 //  ═══════════════════════════════════════════════════════════════════════
-//    地址固定 0xAABB0800，低 8 位是结果位图：
-//
-//      bit0  NSDocumentDirectory        可写
-//      bit1  NSLibraryDirectory         可写
-//      bit2  NSCachesDirectory          可写
-//      bit3  NSApplicationSupportDirectory 可写
-//      bit4  NSTemporaryDirectory       可写
-//      bit5  NSHomeDirectory            可写
-//      bit6  group container（走 hook）  可写
-//      bit7  系统真实 group container 非 nil
-//
-//    读法示例：
-//      0xAABB08FF → 全可写（最理想）
-//      0xAABB08E0 → 只有临时目录/Home/group 可用
-//      0xAABB0860 → 只有 Home + group
-//      0xAABB0800 → 全不可写
-//
-//    崩溃地址在 ips 的 exception.subtype 里直接可读，不用换算。
+//    E 层返回 NSCachesDirectory。
+//    tmp 会被系统清理，Caches 相对持久（仅在空间紧张时清），取 Caches。
 //
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-
-static void VBCrash(uint64_t code) {
-    volatile uint64_t *p = (volatile uint64_t *)code;
-    *p = 1;
-}
 
 static BOOL VBHookInst(Class cls, const char *selName, IMP newImp) {
     if (!cls || !selName || !newImp) return NO;
@@ -55,19 +45,41 @@ static BOOL VBHookClass(Class cls, const char *selName, IMP newImp) {
     return YES;
 }
 
+// ---------------------------------------------------------------------------
+// B/C/D 层
+// ---------------------------------------------------------------------------
 static id VBNilCK0(id self, SEL _cmd) { return nil; }
 static id VBNilCK1(id self, SEL _cmd, id a) { return nil; }
 static id VBNilPF2(id self, SEL _cmd, id a, id b) { return nil; }
 
-static IMP g_realAppGroupIMP = NULL;
-
+// ---------------------------------------------------------------------------
+// E 层：App Group -> NSCachesDirectory（唯一可写的持久位置）
+// ---------------------------------------------------------------------------
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
-                             inDomains:NSUserDomainMask] lastObject];
-    return docs ?: [fm temporaryDirectory];
+
+    // 首选 Caches（可写且持久），退化到 tmp
+    NSURL *caches = [[fm URLsForDirectory:NSCachesDirectory
+                               inDomains:NSUserDomainMask] lastObject];
+    if (!caches) caches = [fm temporaryDirectory];
+    if (!caches) return nil;
+
+    // 预建 SwiftData 会拼的子目录（失败也无妨，交给 App 自己处理）
+    NSArray<NSString *> *subs = @[@"Library", @"Library/Application Support"];
+    for (NSString *s in subs) {
+        NSURL *d = [caches URLByAppendingPathComponent:s isDirectory:YES];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:d.path isDirectory:&isDir] || !isDir) {
+            [fm createDirectoryAtURL:d withIntermediateDirectories:YES
+                          attributes:nil error:NULL];
+        }
+    }
+    return caches;
 }
 
+// ---------------------------------------------------------------------------
+// E2 层
+// ---------------------------------------------------------------------------
 typedef id (*VBInitSuiteFn)(id, SEL, NSString *);
 static VBInitSuiteFn g_origInitSuite = NULL;
 
@@ -78,64 +90,6 @@ static id VBInitWithSuiteName(id self, SEL _cmd, NSString *suite) {
     }
     if (g_origInitSuite) return g_origInitSuite(self, _cmd, suite);
     return nil;
-}
-
-// ===========================================================================
-// 路径可写性
-// ===========================================================================
-static BOOL VBPathWritable(NSString *dir) {
-    if (![dir isKindOfClass:[NSString class]] || dir.length == 0) return NO;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL isDir = NO;
-    if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
-        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
-                            attributes:nil error:NULL]) {
-            return NO;
-        }
-    }
-    NSString *probe = [dir stringByAppendingPathComponent:@"vbw.txt"];
-    BOOL ok = [@"x" writeToFile:probe atomically:YES
-                      encoding:NSUTF8StringEncoding error:NULL];
-    if (ok) [fm removeItemAtPath:probe error:NULL];
-    return ok;
-}
-
-static NSString *VBDir(NSSearchPathDirectory d) {
-    return [NSSearchPathForDirectoriesInDomains(d, NSUserDomainMask, YES) lastObject];
-}
-
-static id VBRealGroupURL(NSString *gid) {
-    Class fm = objc_getClass("NSFileManager");
-    if (!fm || !g_realAppGroupIMP) return nil;
-    SEL sel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
-    Method m = class_getInstanceMethod(fm, sel);
-    if (!m) return nil;
-    IMP cur = method_getImplementation(m);
-    method_setImplementation(m, g_realAppGroupIMP);       // 临时还原
-    id r = ((id (*)(id, SEL, NSString *))g_realAppGroupIMP)([fm defaultManager], sel, gid);
-    method_setImplementation(m, cur);                      // 装回
-    return r;
-}
-
-static void VBRuntimePathMatrix(void) {
-    uint64_t bits = 0;
-
-    if (VBPathWritable(VBDir(NSDocumentDirectory)))            bits |= (1u << 0);
-    if (VBPathWritable(VBDir(NSLibraryDirectory)))             bits |= (1u << 1);
-    if (VBPathWritable(VBDir(NSCachesDirectory)))              bits |= (1u << 2);
-    if (VBPathWritable(VBDir(NSApplicationSupportDirectory)))  bits |= (1u << 3);
-    if (VBPathWritable(NSTemporaryDirectory()))                bits |= (1u << 4);
-    if (VBPathWritable(NSHomeDirectory()))                     bits |= (1u << 5);
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *grp = [fm containerURLForSecurityApplicationGroupIdentifier:
-                  @"group.date.wwmm.vidora"];
-    if (grp && VBPathWritable(grp.path))                        bits |= (1u << 6);
-
-    id real = VBRealGroupURL(@"group.date.wwmm.vidora");
-    if (real != nil)                                           bits |= (1u << 7);
-
-    VBCrash(0xAABB0800ULL | bits);
 }
 
 static void VBInstallAll(void) {
@@ -149,12 +103,8 @@ static void VBInstallAll(void) {
 
     Class fm = objc_getClass("NSFileManager");
     if (fm) {
-        SEL gsel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
-        Method gm = class_getInstanceMethod(fm, gsel);
-        if (gm) {
-            g_realAppGroupIMP = method_getImplementation(gm);
-            method_setImplementation(gm, (IMP)VBAppGroupURL);
-        }
+        VBHookInst(fm, "containerURLForSecurityApplicationGroupIdentifier:",
+                   (IMP)VBAppGroupURL);
     }
 
     Class ud = objc_getClass("NSUserDefaults");
@@ -175,18 +125,14 @@ int vb_install(void) {
     @autoreleasepool { VBInstallAll(); }
     return 0;
 }
-int vb_version(void) { return 0x0F0000; }
+int vb_version(void) { return 0x100000; }
 
 @implementation VidoraBypassLoader
 
 + (void)load {
+    // 只装 hook，不碰文件系统（+load 阶段沙盒未挂载）
     @autoreleasepool {
         VBInstallAll();
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            VBRuntimePathMatrix();
-        });
     }
 }
 
