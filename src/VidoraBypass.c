@@ -1,28 +1,42 @@
 /*
- * VidoraBypass.c — Vidora (tvOS) 侧载补丁，纯 C 单文件、零 Foundation 依赖
+ * VidoraBypass.c — Vidora (tvOS) 侧载补丁，纯 C 单文件
  *
- * 为什么用纯 C：
- *   这个补丁要作为「静态库」被主工程在链接期拉进来。静态库不吃
- *   -fobjc-arc，也不需要 Foundation 头，所以只用 C + ObjC 运行时 API。
- *   任何 arm64 / arm64e 的 tvOS 工具链都能编，包括交叉编译器。
+ * 参考 SenPlayer tvOS 已实测通过的方案（src/SenPlayerTv.m），
+ * 逐条对齐，只保留 Vidora 用得上的部分。
  *
- * 覆盖三件事，全部符号驱动，零硬编码偏移：
- *   A  App Group 容器重定向   自签没有 application-groups entitlement，
- *                              containerURLFor… 返回 nil，SwiftData 落不了盘
- *   B  CloudKit 探针          默认放行原 IMP，只留观测点
- *   C  UserDefaults 家族键     pro/vip/entitle/lifetime/member/purchased/unlock
+ * ─────────────────────────────────────────────────────────────
+ * SenPlayer 的教训（照抄）
+ * ─────────────────────────────────────────────────────────────
+ *   1. App Group 要返回 **Documents**，不是 tmp。
+ *      数据库落在这里；tmp 会被系统在空间紧张时清理，表现为数据丢失。
+ *   2. 必须同时兜住 `-[NSUserDefaults initWithSuiteName:]`。
+ *      App 里硬编码 group.* 时，自签拿到的空域会让"设置存不住"甚至崩。
+ *      处理方式：group.* 一律回落 standardUserDefaults。
+ *   3. hook 必须保存原 IMP，**绝不能** `objc_msgSend(self, _cmd, ...)` ——
+ *      _cmd 就是 hook 自己，会无限递归炸栈。
  *
- * 对外只暴露 vb_install()。
+ * ─────────────────────────────────────────────────────────────
+ * Vidora 的具体情况
+ * ─────────────────────────────────────────────────────────────
+ *   主二进制里 App Group 相关只有 1 处：
+ *       0x102356831  "containerURLForSecurityApplicationGroupIdentifier:"
+ *   实际调用点 4 处（0x10003A11C / 0x100047BE4 / 0x100047E2C / 0x10027DD38）。
+ *
+ *   SwiftData 的 ModelContainer 会用 group.date.wwmm.vidora 作为
+ *   store 目录。自签 profile 没这个 group，containerURLFor... 返回 nil，
+ *   SwiftData 内部断言失败 → App.main() 里 fatalError。
+ *
+ *   所以这里返回 Documents，路径结构与 group 容器一致（有 Library 等），
+ *   SwiftData 在 Documents 下建库即可。
  */
 
 typedef unsigned long      NSUInteger;
 typedef signed char        VB_BOOL;
 
-typedef struct objc_object *id;
+typedef struct objc_object  *id;
 typedef struct objc_selector *SEL;
-typedef struct objc_class  *Class;
+typedef struct objc_class   *Class;
 
-/* ---- 最小外部声明：只依赖 libobjc + libSystem ---- */
 extern id   objc_getClass(const char *name);
 extern SEL  sel_registerName(const char *name);
 extern Class object_getClass(id obj);
@@ -36,11 +50,14 @@ extern int  objc_getClassList(Class *buffer, int count);
 extern id   objc_msgSend(id self, SEL op, ...);
 extern void NSLog(id format, ...);
 
-/* NSString / NSNumber 的类方法，用 id 接住即可 */
+/* NSFileManager 目录常量 */
+#define VB_NS_DOCUMENT_DIRECTORY   9
+#define VB_NS_CACHES_DIRECTORY    13
+#define VB_NS_USER_DOMAIN_MASK     1
+
 static id VB_String(const char *utf8) {
     id cls = objc_getClass("NSString");
-    if (!cls) return 0;
-    return objc_msgSend(cls, sel_registerName("stringWithUTF8String:"), utf8);
+    return cls ? objc_msgSend(cls, sel_registerName("stringWithUTF8String:"), utf8) : 0;
 }
 
 static void VB_Log(const char *msg) {
@@ -59,7 +76,7 @@ typedef struct VBOrig {
     struct VBOrig *next;
 } VBOrig;
 
-#define VB_POOL 256
+#define VB_POOL 128
 static VBOrig g_pool[VB_POOL];
 static int    g_poolUsed = 0;
 static VBOrig *g_head = 0;
@@ -83,7 +100,6 @@ static void *VB_Orig(Class cls, SEL sel) {
     return 0;
 }
 
-/* 类自己实现了才换；换之前把原实现记下来，供回落 */
 static int VB_Hook(Class cls, const char *selName, void *imp) {
     SEL sel;
     void *m;
@@ -91,7 +107,7 @@ static int VB_Hook(Class cls, const char *selName, void *imp) {
     sel = sel_registerName(selName);
     m = class_getInstanceMethod(cls, sel);
     if (!m) return 0;
-    if (method_getImplementation(m) == imp) return 1;   /* 已装过 */
+    if (method_getImplementation(m) == imp) return 1;
     VB_Remember(cls, sel, method_getImplementation(m));
     method_setImplementation(m, imp);
     return 1;
@@ -100,6 +116,14 @@ static int VB_Hook(Class cls, const char *selName, void *imp) {
 /* ========================================================================= */
 /* 大小写无关子串匹配                                                         */
 /* ========================================================================= */
+
+static int VB_StartsWith(const char *s, const char *prefix) {
+    if (!s || !prefix) return 0;
+    while (*prefix) {
+        if (*s++ != *prefix++) return 0;
+    }
+    return 1;
+}
 
 static int VB_ContainsCI(const char *hay, const char *needle) {
     const char *p;
@@ -127,72 +151,75 @@ static int VB_ClassInFamily(Class cls, const char *key) {
 }
 
 /* ========================================================================= */
-/* A. App Group 容器                                                          */
-/*   NSApplicationSupportDirectory = 14, NSUserDomainMask = 1                 */
-/*   结果：<sandbox>/Library/Application Support/ApplicationGroupContainers/<group> */
-/*   目录树交给 App 自己的 createDirectoryAtURL:withIntermediateDirectories: */
-/* ========================================================================= */
+/* E. App Group → Documents（SenPlayer 的做法）
+ *
+ * 返回 Documents 而不是 tmp：SwiftData / CoreData 的库文件落在这里，
+ * tmp 会被系统在空间紧张时清掉。
+ * ========================================================================= */
+
+typedef id (*VB_msgSend_u_u)(id, SEL, NSUInteger, NSUInteger);
+typedef id (*VB_msgSend_0)(id, SEL);
 
 static id VB_AppGroupURL(id self, SEL _cmd, id groupID) {
-    id fm, urls, base, groupsDir, container, ident;
-    SEL sDefault = sel_registerName("defaultManager");
-    SEL sURLs     = sel_registerName("URLsForDirectory:inDomains:");
-    SEL sFirst    = sel_registerName("firstObject");
-    SEL sAppend   = sel_registerName("URLByAppendingPathComponent:isDirectory:");
-    SEL sID       = sel_registerName("identifier");
+    id urls, url;
 
     if (!groupID) return 0;
-
-    /* 只处理字符串型 group id，避免拿到别的对象 */
-    ident = objc_msgSend(groupID, sel_registerName("description"));
-    (void)ident;
+    /* 只处理字符串型 group id */
     if (!objc_msgSend(groupID, sel_registerName("isKindOfClass:"),
                       (id)objc_getClass("NSString"))) {
         return 0;
     }
 
-    fm = objc_msgSend((id)objc_getClass("NSFileManager"), sDefault);
-    if (!fm) return 0;
-
-    urls = objc_msgSend(fm, sURLs, (NSUInteger)14, (NSUInteger)1);
-    base = urls ? objc_msgSend(urls, sFirst) : 0;
-    if (!base) {
-        urls = objc_msgSend(fm, sURLs, (NSUInteger)13, (NSUInteger)1);  /* Caches 兜底 */
-        base = urls ? objc_msgSend(urls, sFirst) : 0;
-    }
-    if (!base) return 0;
-
-    groupsDir = objc_msgSend(base, sAppend,
-                             VB_String("ApplicationGroupContainers"), (VB_BOOL)1);
-    if (!groupsDir) return 0;
-
-    container = objc_msgSend(groupsDir, sAppend, groupID, (VB_BOOL)1);
-    if (!container) return 0;
-
-    /* 就地建目录：Library/Application Support 及 Caches/Preferences */
-    {
-        static const char *subs[] = {
-            "Library",
-            "Library/Application Support",
-            "Library/Caches",
-            "Library/Preferences"
-        };
-        SEL sCreate = sel_registerName(
-            "createDirectoryAtURL:withIntermediateDirectories:attributes:error:");
-        int i;
-        for (i = 0; i < 4; i++) {
-            id dir = objc_msgSend(container, sAppend, VB_String(subs[i]), (VB_BOOL)1);
-            if (!dir) continue;
-            objc_msgSend(fm, sCreate, dir, (VB_BOOL)1, (id)0, (void *)0);
+    urls = ((VB_msgSend_u_u)objc_msgSend)(
+        self, sel_registerName("URLsForDirectory:inDomains:"),
+        (NSUInteger)VB_NS_DOCUMENT_DIRECTORY, (NSUInteger)VB_NS_USER_DOMAIN_MASK);
+    if (urls) {
+        url = ((VB_msgSend_0)objc_msgSend)(urls, sel_registerName("lastObject"));
+        if (url) {
+            VB_Log("containerURLForSecurityApplicationGroupIdentifier: -> Documents");
+            return url;
         }
     }
-    (void)sID;
-    return container;
+
+    url = ((VB_msgSend_0)objc_msgSend)(self, sel_registerName("temporaryDirectory"));
+    VB_Log("containerURLForSecurityApplicationGroupIdentifier: -> tmp (fallback)");
+    return url;
 }
 
 /* ========================================================================= */
-/* C. UserDefaults 家族键                                                     */
+/* E2. -[NSUserDefaults initWithSuiteName:] 兜底
+ *
+ * Vidora 可能通过 group.date.wwmm.vidora 读写共享配置。自签时该 group
+ * 不存在，拿到的是空域 → 设置存不住 / 崩溃。
+ * 处理：group.* 一律回落 standardUserDefaults。
+ *
+ * ★ 必须保存原 IMP，绝不能 objc_msgSend(self, _cmd, suite) —— 会无限递归。
+ * ========================================================================= */
+
+typedef id (*VB_initWithSuiteName_t)(id, SEL, id);
+static VB_initWithSuiteName_t g_origInitWithSuiteName = 0;
+
+static id VB_initWithSuiteName(id self, SEL _cmd, id suite) {
+    const char *s = 0;
+    if (suite) {
+        s = (const char *)objc_msgSend(suite, sel_registerName("UTF8String"));
+    }
+    if (s && VB_StartsWith(s, "group.")) {
+        VB_Log("initWithSuiteName:group.* -> standardUserDefaults");
+        id cls = objc_getClass("NSUserDefaults");
+        return cls ? objc_msgSend(cls, sel_registerName("standardUserDefaults")) : 0;
+    }
+    if (g_origInitWithSuiteName) {
+        return g_origInitWithSuiteName(self, _cmd, suite);
+    }
+    id cls = objc_getClass("NSUserDefaults");
+    return cls ? objc_msgSend(cls, sel_registerName("standardUserDefaults")) : 0;
+}
+
 /* ========================================================================= */
+/* C. UserDefaults 家族键（Vidora 的 Pro 状态不在 UserDefaults，
+ *    这一层是给设置项兜底，保持无害）
+ * ========================================================================= */
 
 static int VB_IsProKey(id key) {
     static const char *keys[] = {
@@ -209,21 +236,11 @@ static int VB_IsProKey(id key) {
     return 0;
 }
 
-/* 注意：原实现从 VB_Orig 取，取不到就直接返回「真」，
-   绝不返回假导致 App 认为没买过。 */
-
 static id VB_objectForKey(id self, SEL _cmd, id key) {
     void *orig;
     if (VB_IsProKey(key)) {
-        id num = objc_getClass("__NSCFBoolean");
-        if (num) {
-            /* +[NSNumber numberWithBool:YES] 的稳定替代：直接用 NSNumber 的 YES 单例 */
-            id cls = objc_getClass("NSNumber");
-            if (cls) {
-                id yes = objc_msgSend(cls, sel_registerName("numberWithBool:"), (VB_BOOL)1);
-                if (yes) return yes;
-            }
-        }
+        id cls = objc_getClass("NSNumber");
+        if (cls) return objc_msgSend(cls, sel_registerName("numberWithBool:"), (VB_BOOL)1);
         return 0;
     }
     orig = VB_Orig(object_getClass(self), _cmd);
@@ -239,19 +256,9 @@ static VB_BOOL VB_boolForKey(id self, SEL _cmd, id key) {
     return ((VB_BOOL (*)(id, SEL, id))orig)(self, _cmd, key);
 }
 
-static long VB_integerForKey(id self, SEL _cmd, id key) {
-    void *orig;
-    if (VB_IsProKey(key)) return 1;
-    orig = VB_Orig(object_getClass(self), _cmd);
-    if (!orig) return 0;
-    return ((long (*)(id, SEL, id))orig)(self, _cmd, key);
-}
-
 static void VB_InstallDefaults(void) {
-    static const char *sels[] = { "objectForKey:", "boolForKey:", "integerForKey:" };
-    static void *imps[] = { (void *)VB_objectForKey,
-                            (void *)VB_boolForKey,
-                            (void *)VB_integerForKey };
+    static const char *sels[] = { "objectForKey:", "boolForKey:" };
+    static void *imps[] = { (void *)VB_objectForKey, (void *)VB_boolForKey };
     int total = objc_getClassList(0, 0);
     int i;
 
@@ -267,7 +274,7 @@ static void VB_InstallDefaults(void) {
             int s;
             if (!c) continue;
             if (!VB_ClassInFamily(c, "userdefaults")) continue;
-            for (s = 0; s < 3; s++) VB_Hook(c, sels[s], imps[s]);
+            for (s = 0; s < 2; s++) VB_Hook(c, sels[s], imps[s]);
         }
     }
 }
@@ -278,16 +285,31 @@ static void VB_InstallDefaults(void) {
 
 int vb_install(void) {
     int n = 0;
+
+    /* E. App Group -> Documents */
     Class fm = objc_getClass("NSFileManager");
     if (fm && VB_Hook(fm, "containerURLForSecurityApplicationGroupIdentifier:",
                       (void *)VB_AppGroupURL)) {
         n++;
         VB_Log("hooked -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]");
     }
+
+    /* E2. NSUserDefaults initWithSuiteName: 兜底（必须保存原 IMP） */
+    {
+        Class ud = objc_getClass("NSUserDefaults");
+        SEL sel = sel_registerName("initWithSuiteName:");
+        void *m = ud ? class_getInstanceMethod(ud, sel) : 0;
+        if (m && method_getImplementation(m) != (void *)VB_initWithSuiteName) {
+            g_origInitWithSuiteName = (VB_initWithSuiteName_t)method_getImplementation(m);
+            method_setImplementation(m, (void *)VB_initWithSuiteName);
+            n++;
+            VB_Log("hooked -[NSUserDefaults initWithSuiteName:]");
+        }
+    }
+
     VB_InstallDefaults();
     VB_Log("install done");
     return n;
 }
 
-/* 版本探针，方便主工程日志核对 */
-int vb_version(void) { return 0x010007; }
+int vb_version(void) { return 0x010008; }
