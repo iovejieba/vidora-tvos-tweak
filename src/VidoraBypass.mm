@@ -246,12 +246,40 @@ int vb_install(void) {
 
 int vb_version(void) { return 0x01000A; }
 
-__attribute__((constructor(101)))
-static void VBCtor(void) {
-    @autoreleasepool {
-        LOG(@"======================================");
-        LOG(@" Vidora tvOS sideload fix");
-        LOG(@"======================================");
-        VBInstallAll();
-    }
+// ===========================================================================
+// 入口：必须用 +load，不能用 constructor
+// ===========================================================================
+//
+// 实测两次崩溃（.c 版 184603 / .mm 版 190325）都发生在 dyld 的
+// runInitializersBottomUp 阶段：
+//
+//   .c  版：vb_install -> +[NSString stringWithUTF8String:] -> _platform_strlen
+//   .mm 版：VBInstallAll -> objc_class::demangledName
+//
+// 原因：constructor（__mod_init_func）执行时，ObjC 运行时还没完成
+// 类注册。`objc_getClassList()` 遍历全类表会碰到未 demangle 的类名，
+// libobjc 内部解引用坏指针 -> SIGSEGV（arm64e 上还是 ptrauth 失败）。
+//
+// 正确时机是 **+load**：
+//   · 由 libobjc 在 __objc_init 阶段调用，此时类表已注册完毕
+//   · 早于 main()，也早于 App 的任何 Swift 代码
+//
+// 但 dylib 里如果只有 C 函数，编译器不会生成 __objc_classlist /
+// __objc_init，+load 就永远不会被调用。所以这里放一个空的 ObjC 类
+// 专门承载 +load —— 这是最稳的写法。
+//
+// SenPlayer 用 constructor 能过，是因为它的 hook 里没有全类表遍历；
+// 我们必须遍历（NSUserDefaults 类簇），所以必须用 +load。
+// ===========================================================================
+
+@interface VidoraBypassLoader : NSObject
+@end
+
+@implementation VidoraBypassLoader
+
++ (void)load {
+    // +load 在 __objc_init 阶段，ObjC 类表已就绪，可安全遍历
+    VBInstallAll();
 }
+
+@end
