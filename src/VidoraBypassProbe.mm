@@ -1,55 +1,71 @@
 //
-//  VidoraBypassProbe.mm — 探针版
+//  VidoraBypassProbe.mm — 探针 v2
 //
-//  ═══════════════════════════════════════════════════════════════
-//  目的：判定 SwiftData 是否真的调用我们 hook 的那个 ObjC 方法
-//  ═══════════════════════════════════════════════════════════════
+//  v1 实验结论：SwiftData **确实**调用
+//      -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]
+//    （ips 显示 0xAABB0001，栈里有 VBAppGroupURL ← sub_100047AF4 ← c1）
 //
-//  背景：之前十几版都在改 GroupContainer.identifier / CloudKitDatabase，
-//        但都失败。有可能是 SwiftData 内部根本不走 ObjC 的
-//        -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]，
-//        那么所有 hook 从头到尾都是空转。
+//  所以 ObjC hook 有效，之前的方向没错。
 //
-//  探针：hook 一旦被调用，立刻崩在固定地址 0xAABB0001。
-//        读 ips 就能知道有没有被调用。
+//  现在要查：hook 返回 Documents 之后，SwiftData 为什么还是建不起来。
 //
-//  ips 判定：
-//    0xAABB0001        → hook 被调用了（SwiftData 走这条路）
-//    0x10003AAAC 附近   → hook 没被调用（SwiftData 走了别的路径）
+//  探针策略（结果全部通过崩溃地址回传）：
 //
-//  同时本次所有诊断都延后到「第一次 hook 被调用时」，
-//  避免在 +load 阶段误判沙盒（那时容器还没建好）。
+//    0xAABB0001  hook 被调用
+//    0xAABB0002  返回的 URL 是 nil
+//    0xAABB0003  Documents 不存在 / 不是目录
+//    0xAABB0004  Documents 不可写
+//    0xAABB0005  Library/Application Support 建不出来
+//    0xAABB00FF  以上全部正常（继续往下跑，让 App 自己崩）
+//
+//  这样一次侧载就能定位到具体环节。
 //
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ---------------------------------------------------------------------------
-// 崩溃地址回传
-// ---------------------------------------------------------------------------
 static void VBCrash(uint64_t code) {
     volatile uint64_t *p = (volatile uint64_t *)code;
     *p = 1;
 }
 
-// ---------------------------------------------------------------------------
-// 钩子：containerURLForSecurityApplicationGroupIdentifier:
-// ---------------------------------------------------------------------------
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
-    // 被调用即崩，回传标记
-    VBCrash(0xAABB0001ULL);
-
-    // 以下不会执行，仅为保持签名完整
     NSFileManager *fm = [NSFileManager defaultManager];
-    return [[fm URLsForDirectory:NSDocumentDirectory
-                       inDomains:NSUserDomainMask] lastObject];
+
+    // 依次判定
+    NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
+                             inDomains:NSUserDomainMask] lastObject];
+    if (!docs) VBCrash(0xAABB0002ULL);
+
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:docs.path isDirectory:&isDir] || !isDir) {
+        VBCrash(0xAABB0003ULL);
+    }
+
+    NSString *probe = [docs.path stringByAppendingPathComponent:@".vbprobe"];
+    BOOL canWrite = [@"x" writeToFile:probe atomically:YES
+                            encoding:NSUTF8StringEncoding error:NULL];
+    if (canWrite) [fm removeItemAtPath:probe error:NULL];
+    if (!canWrite) VBCrash(0xAABB0004ULL);
+
+    // SwiftData 会在容器下拼 "Library/Application Support"
+    NSURL *support = [docs URLByAppendingPathComponent:@"Library/Application Support"
+                                           isDirectory:YES];
+    NSError *err = nil;
+    if (![fm createDirectoryAtURL:support withIntermediateDirectories:YES
+                       attributes:nil error:&err]) {
+        VBCrash(0xAABB0005ULL);
+    }
+
+    // 全部通过 → 返回 Documents，让 App 继续
+    return docs;
 }
 
 @interface VidoraBypassLoader : NSObject
 @end
 
 int vb_install(void) { return 0; }
-int vb_version(void) { return 0x030000; }
+int vb_version(void) { return 0x030001; }
 
 @implementation VidoraBypassLoader
 
