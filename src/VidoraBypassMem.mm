@@ -1,41 +1,85 @@
 //
-//  VidoraBypassMem.mm — 内存库版（去探针）
+//  VidoraBypassMem.mm — 内存库 + 完整五层拦截
 //
-//  ═══════════════════════════════════════════════════════════════
-//  演进（每一步都有 ips 实测支撑）
-//  ═══════════════════════════════════════════════════════════════
-//    v1 0xAABB0001 → SwiftData 确实调用 ObjC app group 方法
-//    v2 0xAABB0004 → Documents 存在但写文件失败
-//    v3 0xAABB0011 → 探针在 g_appGroupCalls>3 时主动崩，
-//                    但栈已进入 sub_100535D0C（App 正常初始化阶段），
-//                    证明 **四个 ModelContainer 全部通过**，
-//                    只是探针条件太严造成的误报。
+//  ═══════════════════════════════════════════════════════════════════
+//  演进（每步有 ips 支撑）
+//  ═══════════════════════════════════════════════════════════════════
+//    v1  0xAABB0001 → SwiftData 调用 ObjC app group 方法（hook 有效）
+//    v2  0xAABB0004 → Documents 存在但写文件失败
+//    v3  T 包       → 探针误报，但栈已进 sub_100535D0C
+//                     ⇒ 四个 ModelContainer 全过（内存库生效）
+//    v4  U 包       → 崩在 CloudKit 框架内部
+//                     CloudKit ← dispatch_once ← sub_10024FF28
+//                     ← sub_100535D0C ← sub_10003B598 ← App.main
+//                     ⇒ 需要 B/C/D 层拦截 CKContainer
 //
-//  ═══════════════════════════════════════════════════════════════
-//  本版：去掉主动崩溃，只做 hook，让 App 自己跑
-//  ═══════════════════════════════════════════════════════════════
-//
-//  hook 行为：
-//    把 group container 指到 Documents（SenPlayer 做法）
-//    并预建 Library/Application Support，减少 SwiftData 内部失败
-//
-//  不再有主动崩溃，App 能跑到哪就是哪。
+//  ═══════════════════════════════════════════════════════════════════
+//  五层（对齐 SenPlayer tvOS 已实测方案）
+//  ═══════════════════════════════════════════════════════════════════
+//    B  +[CKContainer defaultContainer]                    → nil
+//    C  +[CKContainer containerWithIdentifier:]            → nil
+//    D  -[PFCloudKitContainerProvider containerWithIdentifier:options:] → nil
+//    E  -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:] → Documents
+//    E2 -[NSUserDefaults initWithSuiteName:]   group.* → standardUserDefaults
 //
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
-static volatile int g_calls = 0;
+// ===========================================================================
+// 钩子工具
+// ===========================================================================
+
+static BOOL VBHookInst(Class cls, const char *selName, IMP newImp) {
+    if (!cls || !selName || !newImp) return NO;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    if (method_getImplementation(m) == newImp) return YES;
+    method_setImplementation(m, newImp);
+    return YES;
+}
+
+static BOOL VBHookClass(Class cls, const char *selName, IMP newImp) {
+    if (!cls || !selName || !newImp) return NO;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) return NO;
+    if (method_getImplementation(m) == newImp) return YES;
+    method_setImplementation(m, newImp);
+    return YES;
+}
+
+// ===========================================================================
+// B/C. CKContainer
+// ===========================================================================
+
+static id VBNilCK0(id self, SEL _cmd) {
+    return nil;
+}
+static id VBNilCK1(id self, SEL _cmd, id a) {
+    return nil;
+}
+
+// ===========================================================================
+// D. PFCloudKitContainerProvider
+// ===========================================================================
+
+static id VBNilPF2(id self, SEL _cmd, id a, id b) {
+    return nil;
+}
+
+// ===========================================================================
+// E. App Group -> Documents
+// ===========================================================================
 
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
-    g_calls++;
-
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
                              inDomains:NSUserDomainMask] lastObject];
     if (!docs) docs = [fm temporaryDirectory];
 
-    // 预建 SwiftData 会拼的子目录，尽力而为
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSArray<NSString *> *subs = @[
@@ -49,26 +93,72 @@ static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
                           attributes:nil error:NULL];
         }
     });
-
     return docs;
+}
+
+// ===========================================================================
+// E2. initWithSuiteName:
+// ===========================================================================
+
+typedef id (*VBInitSuiteFn)(id, SEL, NSString *);
+static VBInitSuiteFn g_origInitSuite = NULL;
+
+static id VBInitWithSuiteName(id self, SEL _cmd, NSString *suite) {
+    if ([suite isKindOfClass:[NSString class]] && [suite hasPrefix:@"group."]) {
+        return [NSUserDefaults standardUserDefaults];
+    }
+    if (g_origInitSuite) return g_origInitSuite(self, _cmd, suite);
+    return [NSUserDefaults standardUserDefaults];
+}
+
+// ===========================================================================
+// 安装
+// ===========================================================================
+
+static void VBInstallAll(void) {
+    // B/C
+    Class ck = objc_getClass("CKContainer");
+    if (ck) {
+        VBHookClass(ck, "defaultContainer", (IMP)VBNilCK0);
+        VBHookClass(ck, "containerWithIdentifier:", (IMP)VBNilCK1);
+    }
+
+    // D
+    Class pf = objc_getClass("PFCloudKitContainerProvider");
+    if (pf) {
+        VBHookInst(pf, "containerWithIdentifier:options:", (IMP)VBNilPF2);
+    }
+
+    // E
+    Class fm = objc_getClass("NSFileManager");
+    if (fm) {
+        VBHookInst(fm, "containerURLForSecurityApplicationGroupIdentifier:",
+                   (IMP)VBAppGroupURL);
+    }
+
+    // E2
+    Class ud = objc_getClass("NSUserDefaults");
+    if (ud) {
+        SEL sel = sel_registerName("initWithSuiteName:");
+        Method m = class_getInstanceMethod(ud, sel);
+        if (m) {
+            g_origInitSuite = (VBInitSuiteFn)method_getImplementation(m);
+            method_setImplementation(m, (IMP)VBInitWithSuiteName);
+        }
+    }
 }
 
 @interface VidoraBypassLoader : NSObject
 @end
 
 int vb_install(void) { return 0; }
-int vb_version(void) { return 0x040001; }
+int vb_version(void) { return 0x050000; }
 
 @implementation VidoraBypassLoader
 
 + (void)load {
     @autoreleasepool {
-        Class fm = objc_getClass("NSFileManager");
-        if (!fm) return;
-        SEL sel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
-        Method m = class_getInstanceMethod(fm, sel);
-        if (!m) return;
-        method_setImplementation(m, (IMP)VBAppGroupURL);
+        VBInstallAll();
     }
 }
 
