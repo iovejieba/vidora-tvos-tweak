@@ -20,6 +20,41 @@ on:
       - '.github/workflows/build.yml'
 
 jobs:
+
+  dylib-ios:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm lld python3 curl xz-utils
+
+      - name: Fetch iOS SDK
+        run: |
+          set -eux
+          curl -L --retry 5 --retry-delay 3 -o sdks.tar.gz             https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
+          tar xzf sdks.tar.gz
+          ls -d sdks-master/iPhoneOS*.sdk | sort -V | tail -3
+
+      - name: Compile iOS dylib
+        run: |
+          set -eux
+          SDK=$(ls -d sdks-master/iPhoneOS*.sdk | sort -V | tail -1)
+          echo "using SDK: $SDK"
+          mkdir -p build
+          clang             -target arm64-apple-ios15.0             -isysroot "$SDK"             -fuse-ld=lld             -dynamiclib             -O2             -fblocks             -fobjc-arc             -fno-sanitize=all             -Wno-nullability-completeness             -Wno-macro-redefined             -o build/VidoraIOSFix.dylib             ios-src/VidoraIOSFix.mm             -framework Foundation             -framework CoreFoundation             -lobjc             -Wl,-install_name,@rpath/VidoraIOSFix.dylib             -Wl,-undefined,dynamic_lookup
+          ls -la build/VidoraIOSFix.dylib
+          python3 scripts/verify_dylib.py build/VidoraIOSFix.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VidoraIOSFix.dylib
+          path: build/VidoraIOSFix.dylib
+          if-no-files-found: error
+
   dylib:
     runs-on: ubuntu-latest
     steps:
