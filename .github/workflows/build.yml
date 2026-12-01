@@ -67,7 +67,6 @@ jobs:
               -Wl,-install_name,@rpath/VidoraBypass.dylib \
               -Wl,-undefined,dynamic_lookup
           done
-          cp build/VidoraBypassMem.dylib build/VidoraBypassMem.dylib
 
           ls -la build/*.dylib
 
