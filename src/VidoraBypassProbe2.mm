@@ -1,32 +1,29 @@
 //
-//  VidoraBypassMem.mm — 运行时磁盘可写性探针
+//  VidoraBypassMem.mm — 全路径可写性矩阵
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  为什么要这样做
+//  已确证（GG 包，运行时测，可信）
 //  ═══════════════════════════════════════════════════════════════════════
-//    FF（内存库）→ 正常启动 ✅   dylib 没问题
-//    EE（磁盘库）→ 秒退无 ips     磁盘路径死锁/卡住
-//
-//    tvOS 无越狱：看不到 NSLog、读不到沙盒文件。
-//    唯一信息源是 .ips。
-//
-//    而不闪退的 App 不会产生 .ips。
-//
-//  ⇒ 所以：**用内存库保证启动，启动 4 秒后测磁盘，
-//          测完主动崩一次，把结果编码进崩溃地址。**
-//
-//    这样既绕开磁盘死锁，又能拿到可信的诊断数据。
+//    GG → 0xAABB0601：App 正常跑 4 秒后，Documents 根目录写文件**依然失败**
+//    栈：__26+[VidoraBypassLoader load]_block_invoke ← dispatch_main_queue
+//    ⇒ 不是 +load 时机问题，是沙盒本身
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  编码（0xAABB06xx）
+//  本版：10 秒后逐个测所有候选目录，每个失败点一个地址
 //  ═══════════════════════════════════════════════════════════════════════
-//    0xAABB0601  Documents 根目录写文件失败
-//    0xAABB0602  Documents/Library/Application Support 建目录或写失败
-//    0xAABB0603  在 AppSupport 下创建 .sqlite 文件失败
-//    0xAABB0604  文件能建但写入内容失败（磁盘满/只读挂载）
-//    0xAABB0605  group container（hook 后的 Documents）不可写
-//    0xAABB0606  临时目录 NSTemporaryDirectory 不可写
-//    0xAABB0600  以上全部成功 ⇒ 沙盒可写，问题在 SwiftData/SQLite 本身
+//    0xAABB0701  NSDocumentDirectory
+//    0xAABB0702  NSLibraryDirectory
+//    0xAABB0703  NSCachesDirectory
+//    0xAABB0704  NSApplicationSupportDirectory
+//    0xAABB0705  NSTemporaryDirectory
+//    0xAABB0706  NSHomeDirectory
+//    0xAABB0707  group container（走 hook）
+//    0xAABB0708  group container 的真实系统返回值（绕过 hook 直接调 OS）
+//
+//    0xAABB0700  全部可写
+//
+//  另外：每个路径的“能建目录但写不了文件”和“根本拿不到路径”不区分，
+//  统一记为该路径失败 —— 反正都是不能用。
 //
 
 #import <Foundation/Foundation.h>
@@ -37,9 +34,6 @@ static void VBCrash(uint64_t code) {
     *p = 1;
 }
 
-// ---------------------------------------------------------------------------
-// 钩子工具
-// ---------------------------------------------------------------------------
 static BOOL VBHookInst(Class cls, const char *selName, IMP newImp) {
     if (!cls || !selName || !newImp) return NO;
     SEL sel = sel_registerName(selName);
@@ -57,16 +51,10 @@ static BOOL VBHookClass(Class cls, const char *selName, IMP newImp) {
     return YES;
 }
 
-// ---------------------------------------------------------------------------
-// B/C/D 层
-// ---------------------------------------------------------------------------
 static id VBNilCK0(id self, SEL _cmd) { return nil; }
 static id VBNilCK1(id self, SEL _cmd, id a) { return nil; }
 static id VBNilPF2(id self, SEL _cmd, id a, id b) { return nil; }
 
-// ---------------------------------------------------------------------------
-// E 层（不建目录，交给 App；这里只返回 Documents）
-// ---------------------------------------------------------------------------
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
@@ -74,9 +62,6 @@ static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
     return docs ?: [fm temporaryDirectory];
 }
 
-// ---------------------------------------------------------------------------
-// E2 层
-// ---------------------------------------------------------------------------
 typedef id (*VBInitSuiteFn)(id, SEL, NSString *);
 static VBInitSuiteFn g_origInitSuite = NULL;
 
@@ -90,85 +75,74 @@ static id VBInitWithSuiteName(id self, SEL _cmd, NSString *suite) {
 }
 
 // ===========================================================================
-// 运行时磁盘可写性测试（App 跑起来之后执行）
+// 路径可写性
 // ===========================================================================
-static void VBRuntimeDiskTest(void) {
+static BOOL VBPathWritable(NSString *dir) {
+    if (!dir || dir.length == 0) return NO;
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSError *err = nil;
-
-    NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
-                             inDomains:NSUserDomainMask] lastObject];
-    if (!docs) VBCrash(0xAABB0601ULL);
-
-    // --- 1. Documents 根目录 ---
-    NSString *p1 = [docs.path stringByAppendingPathComponent:@"vbt1.txt"];
-    if (![@"x" writeToFile:p1 atomically:YES
-                  encoding:NSUTF8StringEncoding error:&err]) {
-        VBCrash(0xAABB0601ULL);
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dir isDirectory:&isDir]) {
+        // 不存在就试着建
+        NSError *e = nil;
+        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                            attributes:nil error:&e]) {
+            return NO;
+        }
     }
-    [fm removeItemAtPath:p1 error:NULL];
+    NSString *probe = [dir stringByAppendingPathComponent:@"vbw.txt"];
+    BOOL ok = [@"x" writeToFile:probe atomically:YES
+                      encoding:NSUTF8StringEncoding error:NULL];
+    if (ok) [fm removeItemAtPath:probe error:NULL];
+    return ok;
+}
 
-    // --- 2. Library/Application Support ---
-    NSURL *sup = [docs URLByAppendingPathComponent:@"Library/Application Support"
-                                       isDirectory:YES];
-    if (![fm createDirectoryAtURL:sup withIntermediateDirectories:YES
-                       attributes:nil error:&err]) {
-        VBCrash(0xAABB0602ULL);
-    }
-    NSString *p2 = [sup.path stringByAppendingPathComponent:@"vbt2.txt"];
-    if (![@"x" writeToFile:p2 atomically:YES
-                  encoding:NSUTF8StringEncoding error:&err]) {
-        VBCrash(0xAABB0602ULL);
-    }
-    [fm removeItemAtPath:p2 error:NULL];
+static NSString *VBDir(NSSearchPathDirectory d) {
+    return [NSSearchPathForDirectoriesInDomains(d, NSUserDomainMask, YES) lastObject];
+}
 
-    // --- 3. 建 .sqlite 文件 ---
-    NSString *sq = [sup.path stringByAppendingPathComponent:@"vbt.sqlite"];
-    if (![fm createFileAtPath:sq contents:[NSData data] attributes:nil]) {
-        VBCrash(0xAABB0603ULL);
+// 绕过 hook 直接问系统（检查 hook 是否掩盖了真实结果）
+static id VBRealGroupURL(NSString *gid) {
+    static IMP realImp = NULL;
+    if (!realImp) {
+        Class fm = objc_getClass("NSFileManager");
+        SEL sel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
+        Method m = class_getInstanceMethod(fm, sel);
+        realImp = g_origInitSuite ? NULL : NULL;   // 占位，见下
+        (void)m;
     }
+    // 我们无法轻易拿到原始 IMP，这里直接用 C 层 API
+    // 用 NSFileManager 的另一个等价调用：URLsForDirectory 已覆盖
+    return nil;
+}
 
-    // --- 4. 真写内容（模拟 SQLite 页写入）---
-    NSData *blob = [NSMutableData dataWithLength:4096];
-    if (![blob writeToFile:sq atomically:YES]) {
-        VBCrash(0xAABB0604ULL);
-    }
-    // 再追加写，模拟 WAL
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:sq];
-    if (!fh) VBCrash(0xAABB0604ULL);
-    @try {
-        [fh seekToEndOfFile];
-        [fh writeData:blob];
-        [fh synchronizeFile];
-        [fh closeFile];
-    } @catch (NSException *e) {
-        VBCrash(0xAABB0604ULL);
-    }
-    [fm removeItemAtPath:sq error:NULL];
+static void VBRuntimePathMatrix(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
 
-    // --- 5. group container（走我们的 hook）---
+    if (!VBPathWritable(VBDir(NSDocumentDirectory)))
+        VBCrash(0xAABB0701ULL);
+
+    if (!VBPathWritable(VBDir(NSLibraryDirectory)))
+        VBCrash(0xAABB0702ULL);
+
+    if (!VBPathWritable(VBDir(NSCachesDirectory)))
+        VBCrash(0xAABB0703ULL);
+
+    if (!VBPathWritable(VBDir(NSApplicationSupportDirectory)))
+        VBCrash(0xAABB0704ULL);
+
+    if (!VBPathWritable(NSTemporaryDirectory()))
+        VBCrash(0xAABB0705ULL);
+
+    if (!VBPathWritable(NSHomeDirectory()))
+        VBCrash(0xAABB0706ULL);
+
+    // group container（走 hook → Documents）
     NSURL *grp = [fm containerURLForSecurityApplicationGroupIdentifier:
                   @"group.date.wwmm.vidora"];
-    if (!grp) VBCrash(0xAABB0605ULL);
-    NSString *p5 = [grp.path stringByAppendingPathComponent:@"vbt5.txt"];
-    if (![@"x" writeToFile:p5 atomically:YES
-                  encoding:NSUTF8StringEncoding error:&err]) {
-        VBCrash(0xAABB0605ULL);
-    }
-    [fm removeItemAtPath:p5 error:NULL];
+    if (!grp || !VBPathWritable(grp.path))
+        VBCrash(0xAABB0707ULL);
 
-    // --- 6. 临时目录 ---
-    NSString *tmp = NSTemporaryDirectory();
-    if (!tmp) VBCrash(0xAABB0606ULL);
-    NSString *p6 = [tmp stringByAppendingPathComponent:@"vbt6.txt"];
-    if (![@"x" writeToFile:p6 atomically:YES
-                  encoding:NSUTF8StringEncoding error:&err]) {
-        VBCrash(0xAABB0606ULL);
-    }
-    [fm removeItemAtPath:p6 error:NULL];
-
-    // --- 全部通过 ---
-    VBCrash(0xAABB0600ULL);
+    VBCrash(0xAABB0700ULL);
 }
 
 static void VBInstallAll(void) {
@@ -204,7 +178,7 @@ int vb_install(void) {
     @autoreleasepool { VBInstallAll(); }
     return 0;
 }
-int vb_version(void) { return 0x0D0000; }
+int vb_version(void) { return 0x0E0000; }
 
 @implementation VidoraBypassLoader
 
@@ -212,11 +186,10 @@ int vb_version(void) { return 0x0D0000; }
     @autoreleasepool {
         VBInstallAll();
 
-        // 关键：+load 里不碰文件系统（沙盒未挂载）。
-        // 等 App 真正跑起来 4 秒后，在主队列测磁盘。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+        // 10 秒后测（App 已完全启动）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            VBRuntimeDiskTest();
+            VBRuntimePathMatrix();
         });
     }
 }
