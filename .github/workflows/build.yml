@@ -53,11 +53,12 @@ jobs:
             -dynamiclib \
             -O2 \
             -fblocks \
+            -fobjc-arc \
             -fno-sanitize=all \
             -Wno-nullability-completeness \
             -Wno-macro-redefined \
             -o build/VidoraBypass.dylib \
-            src/VidoraBypass.c \
+            src/VidoraBypass.mm \
             -framework Foundation \
             -framework CoreFoundation \
             -lobjc \
