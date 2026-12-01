@@ -316,11 +316,11 @@ static void VBProbeDeferred(void);
     // +load 在 __objc_init 阶段，ObjC 类表已就绪，可安全 hook
     VBInstallAll();
 
-    // 诊断延后到主队列：+load 阶段 NSFileManager 的部分能力还没就绪
-    dispatch_async(dispatch_get_main_queue(), ^{
-        VBProbeDeferred();
-        LOG(@"probe done");
-    });
+    // 探针必须同步跑完 —— App.main() 是同步阻塞的，
+    // dispatch_async 投到主队列的 block 在崩溃前根本没机会执行。
+    // 这里只用 NSFileManager 的简单 API，不遍历类表，安全。
+    VBProbeDeferred();
+    LOG(@"probe done");
 }
 
 @end
@@ -342,28 +342,48 @@ static void VBProbeDeferred(void);
 // ===========================================================================
 
 static void VBProbeContainer(void) {
-    // 先看看沙盒的关键目录是否可写 —— SwiftData 落盘失败最常见的原因
     NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableString *report = [NSMutableString string];
+
+    [report appendString:@"=== VidoraBypass probe ===\n"];
+
     NSArray<NSURL *> *docs = [fm URLsForDirectory:NSDocumentDirectory
                                         inDomains:NSUserDomainMask];
     NSArray<NSURL *> *apps = [fm URLsForDirectory:NSApplicationSupportDirectory
                                         inDomains:NSUserDomainMask];
-    LOG(@"Documents  = %@", docs.firstObject.path);
-    LOG(@"AppSupport = %@", apps.firstObject.path);
 
-    for (NSURL *u in @[docs.firstObject ?: [NSURL fileURLWithPath:@"/tmp"],
-                       apps.firstObject ?: [NSURL fileURLWithPath:@"/tmp"]]) {
-        NSString *test = [u.path stringByAppendingPathComponent:@".vb_write_test"];
+    NSString *docPath = docs.firstObject.path ?: @"(nil)";
+    NSString *appPath = apps.firstObject.path ?: @"(nil)";
+
+    LOG(@"Documents  = %@", docPath);
+    LOG(@"AppSupport = %@", appPath);
+    [report appendFormat:@"Documents  = %@\n", docPath];
+    [report appendFormat:@"AppSupport = %@\n", appPath];
+
+    for (NSString *p in @[docPath, appPath]) {
+        if ([p isEqualToString:@"(nil)"]) continue;
+        BOOL isDir = NO;
+        BOOL exists = [fm fileExistsAtPath:p isDirectory:&isDir];
+        NSString *test = [p stringByAppendingPathComponent:@".vb_write_test"];
         BOOL ok = [@"x" writeToFile:test atomically:YES
                            encoding:NSUTF8StringEncoding error:NULL];
-        LOG(@"writable %@ : %@", u.path, ok ? @"YES" : @"NO");
+        LOG(@"  %@ exists=%d isDir=%d writable=%d", p, exists, isDir, ok);
+        [report appendFormat:@"  %@ exists=%d isDir=%d writable=%d\n",
+                             p, exists, isDir, ok];
         if (ok) [fm removeItemAtPath:test error:NULL];
     }
 
-    // app group 容器（我们的 hook 会把它变成 Documents）
     NSURL *group = [fm containerURLForSecurityApplicationGroupIdentifier:
                     @"group.date.wwmm.vidora"];
     LOG(@"group container = %@", group.path ?: @"(nil)");
+    [report appendFormat:@"group container = %@\n", group.path ?: @"(nil)"];
+
+    // 把报告写到 Documents，崩溃后仍可读
+    NSString *out = [docPath isEqualToString:@"(nil)"] ? @"/tmp/vb_probe.txt"
+        : [docPath stringByAppendingPathComponent:@"vb_probe.txt"];
+    [report writeToFile:out atomically:YES
+               encoding:NSUTF8StringEncoding error:NULL];
+    LOG(@"report -> %@", out);
 }
 
 static void VBProbeDeferred(void) {
