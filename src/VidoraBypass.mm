@@ -82,6 +82,40 @@ static BOOL VBHookInst(Class cls, const char *selName, IMP newImp) {
 // ===========================================================================
 
 // ===========================================================================
+// B/C. CKContainer 类方法 -> nil
+//
+// 自签 profile 没有 iCloud 权限，CKContainer 相关调用会在框架内部崩。
+// SenPlayer 实测：defaultContainer / containerWithIdentifier: 都要兜。
+//
+// 注意：Vidora 主二进制里 `containerWithIdentifier:` 这个 selector 不存在
+// （check_hooks.py 早就报 absent），所以 hook 会 skip，这是正常的。
+// ===========================================================================
+
+static id VBNilContainer(id self, SEL _cmd) {
+    LOG(@"+[CKContainer %@] -> nil", NSStringFromSelector(_cmd));
+    return nil;
+}
+
+static id VBNilContainerWithID(id self, SEL _cmd, NSString *ident) {
+    LOG(@"+[CKContainer containerWithIdentifier:%@] -> nil", ident);
+    return nil;
+}
+
+// ===========================================================================
+// D. CoreData + CloudKit 的容器提供者
+//
+// SwiftData 底层走 CoreData，这条路径在 load store 时会无条件连 CloudKit。
+// 返回 nil 让它降级为纯本地存储。
+//
+// 代价（SenPlayer 已记录）：点「同步」会崩，因为 App 拿到 nil 后强解包。
+// ===========================================================================
+
+static id VBNilPFContainer(id self, SEL _cmd, NSString *ident, id options) {
+    LOG(@"-[PFCloudKitContainerProvider containerWithIdentifier:options:] -> nil");
+    return nil;
+}
+
+// ===========================================================================
 // E. App Group -> Documents
 // ===========================================================================
 
@@ -235,6 +269,54 @@ static void VBInstallDefaults(void) {
 static void VBInstallAll(void) {
     int n = 0;
 
+    // ---- B/C. CKContainer ----
+    // 自签没 iCloud 权限，CKContainer 相关调用会在框架内部崩
+    {
+        Class ck = objc_getClass("CKContainer");
+        if (ck) {
+            SEL s1 = sel_registerName("defaultContainer");
+            Method m1 = class_getClassMethod(ck, s1);
+            if (m1) {
+                method_setImplementation(m1, (IMP)VBNilContainer);
+                n++;
+                LOG(@"+[CKContainer defaultContainer] -> nil");
+            } else {
+                LOG(@"(skip) CKContainer.defaultContainer");
+            }
+
+            SEL s2 = sel_registerName("containerWithIdentifier:");
+            Method m2 = class_getClassMethod(ck, s2);
+            if (m2) {
+                method_setImplementation(m2, (IMP)VBNilContainerWithID);
+                n++;
+                LOG(@"+[CKContainer containerWithIdentifier:] -> nil");
+            } else {
+                LOG(@"(skip) CKContainer.containerWithIdentifier: — Vidora 未使用");
+            }
+        } else {
+            LOG(@"(skip) CKContainer 类不存在");
+        }
+    }
+
+    // ---- D. PFCloudKitContainerProvider ----
+    // SwiftData/CoreData 在 load store 时无条件连 CloudKit，返回 nil
+    // 让它降级为纯本地存储
+    {
+        Class pf = objc_getClass("PFCloudKitContainerProvider");
+        if (pf) {
+            if (VBHookInst(pf, "containerWithIdentifier:options:",
+                           (IMP)VBNilPFContainer)) {
+                n++;
+                LOG(@"-[PFCloudKitContainerProvider containerWithIdentifier:options:] -> nil");
+            } else {
+                LOG(@"(skip) PFCloudKitContainerProvider");
+            }
+        } else {
+            LOG(@"(skip) PFCloudKitContainerProvider 类不存在");
+        }
+    }
+
+    // ---- E. App Group -> Documents ----
     Class fm = objc_getClass("NSFileManager");
     if (fm && VBHookInst(fm, "containerURLForSecurityApplicationGroupIdentifier:",
                          (IMP)VBAppGroupURL)) {
@@ -244,6 +326,7 @@ static void VBInstallAll(void) {
         LOG(@"(skip) NSFileManager app group");
     }
 
+    // ---- E2. NSUserDefaults initWithSuiteName: ----
     {
         Class ud = objc_getClass("NSUserDefaults");
         SEL sel = sel_registerName("initWithSuiteName:");
