@@ -57,21 +57,21 @@ jobs:
             -fno-sanitize=all \
             -Wno-nullability-completeness \
             -Wno-macro-redefined \
-            -o build/VidoraBypass.dylib \
-            src/VidoraBypass.mm \
+            -o build/VidoraBypassDiag.dylib \
+            src/VidoraBypassDiag.mm \
             -framework Foundation \
             -framework CoreFoundation \
             -lobjc \
             -Wl,-install_name,@rpath/VidoraBypass.dylib \
             -Wl,-undefined,dynamic_lookup
 
-          ls -la build/VidoraBypass.dylib
+          ls -la build/VidoraBypassDiag.dylib
 
       - name: Verify Mach-O + dyld streams
-        run: python3 scripts/verify_dylib.py build/VidoraBypass.dylib
+        run: python3 scripts/verify_dylib.py build/VidoraBypassDiag.dylib
 
       - uses: actions/upload-artifact@v4
         with:
           name: VidoraBypass.dylib
-          path: build/VidoraBypass.dylib
+          path: build/VidoraBypassDiag.dylib
           if-no-files-found: error
