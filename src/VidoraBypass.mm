@@ -81,16 +81,6 @@ static BOOL VBHookInst(Class cls, const char *selName, IMP newImp) {
 // 字符串工具
 // ===========================================================================
 
-static BOOL VBClassInFamily(Class cls, NSString *key) {
-    for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
-        const char *n = class_getName(c);
-        if (!n) continue;
-        NSString *s = [NSString stringWithUTF8String:n];
-        if (s && [s.lowercaseString containsString:key]) return YES;
-    }
-    return NO;
-}
-
 // ===========================================================================
 // E. App Group -> Documents
 // ===========================================================================
@@ -170,30 +160,72 @@ static BOOL VB_boolForKey(id self, SEL _cmd, NSString *key) {
     return ((BOOL (*)(id, SEL, NSString *))orig)(self, _cmd, key);
 }
 
+// ===========================================================================
+// 注意：**不要**用 objc_getClassList 遍历全类表
+// ===========================================================================
+//
+// 实测三次崩溃都指向同一处：
+//
+//   v11  constructor 版：VBInstallAll -> objc_class::demangledName
+//   v12  +load 版      ：VBInstallAll -> objc_class::demangledName
+//                         （load_images -> notifyObjCInit -> +load）
+//
+// 即使到了 +load，objc_getClassList() 返回的**整个进程**类表里，
+// 仍有其它镜像的类没完成 demangle（dyld 是 bottom-up 加载，
+// 我们的 dylib 很可能排在前面）。libobjc 在 demangledName 里
+// 解引用那些类的 ro->name 时，arm64e 上过不了 ptrauth -> SIGSEGV。
+//
+// 所以改成定点 hook：
+//   · NSUserDefaults 的类簇子类名是稳定的内部实现细节，可以直接
+//     objc_getClass 点名（查表，不遍历）
+//   · 额外跑一遍类表遍历是可选增强，用 __has_feature 保护 + 延后
+//
+// 这也解释了为什么 SenPlayer 能过：它的 hook 只针对已知类名，
+// 没有 getClassList。
+// ===========================================================================
+
+// NSUserDefaults 的已知真身类名（iOS/tvOS 各版本累积）
+static const char *const kDefaultsClassNames[] = {
+    "NSUserDefaults",
+    "NSRegistrationDomain",
+    "__NSUserDefaults",
+    "NSUserDefaultsAppGroup",
+    "NSUbiquitousUserDefaults",
+    "NSUserDefaultsSearchList",
+};
+
 static void VBInstallDefaults(void) {
     static const char *sels[] = { "objectForKey:", "boolForKey:" };
     static IMP imps[] = { (IMP)VB_objectForKey, (IMP)VB_boolForKey };
 
-    int total = objc_getClassList(NULL, 0);
-    if (total <= 0) return;
-
     int hooked = 0;
-    for (int i = 0; i < total; i += 256) {
-        Class buf[256];
-        int want = (total - i) < 256 ? (total - i) : 256;
-        int got = objc_getClassList(buf, want);
-        if (got <= 0) break;
-        for (int k = 0; k < got; k++) {
-            Class c = buf[k];
-            if (!c) continue;
-            // NSUserDefaults 是类簇，真身是私有子类，必须逐个命中
-            if (!VBClassInFamily(c, @"userdefaults")) continue;
-            for (int s = 0; s < 2; s++) {
-                if (VBHookInst(c, sels[s], imps[s])) hooked++;
+    size_t n = sizeof(kDefaultsClassNames) / sizeof(kDefaultsClassNames[0]);
+
+    for (size_t i = 0; i < n; i++) {
+        Class c = objc_getClass(kDefaultsClassNames[i]);
+        if (!c) continue;
+        for (int s = 0; s < 2; s++) {
+            if (VBHookInst(c, sels[s], imps[s])) hooked++;
+        }
+        LOG(@"defaults class %s hooked", kDefaultsClassNames[i]);
+    }
+
+    // 兜底：standardUserDefaults 实例所属的类
+    {
+        id d = [NSUserDefaults standardUserDefaults];
+        if (d) {
+            Class c = object_getClass(d);
+            if (c) {
+                const char *cn = class_getName(c);
+                LOG(@"standardUserDefaults runtime class = %s", cn ? cn : "?");
+                for (int s = 0; s < 2; s++) {
+                    if (VBHookInst(c, sels[s], imps[s])) hooked++;
+                }
             }
         }
     }
-    LOG(@"defaults hooked=%d", hooked);
+
+    LOG(@"defaults hooked=%d (定点，不遍历类表)", hooked);
 }
 
 // ===========================================================================
