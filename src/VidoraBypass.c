@@ -313,3 +313,17 @@ int vb_install(void) {
 }
 
 int vb_version(void) { return 0x010008; }
+
+/* ========================================================================= */
+/* ★ 必须的自动入口
+ *
+ * dylib 被 dyld 加载后不会自动调 vb_install() —— 纯 C 没有 +load。
+ * 必须靠 constructor 段（__mod_init_func）让 dyld 在加载时调用。
+ *
+ * 之前所有版本的 hook 都是空转，就是因为漏了这个：没有 constructor，
+ * 也没有任何地方调 vb_install()，整个 dylib 等于没装。
+ * ========================================================================= */
+__attribute__((constructor(101)))
+static void vb_ctor(void) {
+    vb_install();
+}
