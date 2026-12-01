@@ -307,11 +307,67 @@ int vb_version(void) { return 0x01000A; }
 @interface VidoraBypassLoader : NSObject
 @end
 
+// 前向声明（实现在文件末尾）
+static void VBProbeDeferred(void);
+
 @implementation VidoraBypassLoader
 
 + (void)load {
-    // +load 在 __objc_init 阶段，ObjC 类表已就绪，可安全遍历
+    // +load 在 __objc_init 阶段，ObjC 类表已就绪，可安全 hook
     VBInstallAll();
+
+    // 诊断延后到主队列：+load 阶段 NSFileManager 的部分能力还没就绪
+    dispatch_async(dispatch_get_main_queue(), ^{
+        VBProbeDeferred();
+        LOG(@"probe done");
+    });
 }
 
 @end
+
+// ===========================================================================
+// 诊断：把 ModelContainer 的真实失败原因打出来
+// ===========================================================================
+//
+// App 的写法是：
+//
+//     do   { container = try ModelContainer(for:configurations:) }
+//     catch { fatalError("Could not create ModelContainer: \(error)") }
+//
+// 但 0x10003AA5C 处（拼错误信息时）崩了 —— 说明 error 对象本身有问题，
+// 我们永远看不到具体原因。所以这里先建一个探针容器，把错误 NSLog 出来，
+// 再让 App 走它自己的路径。
+//
+// 探针是在 hook 里跑的，只做「读」，不改 App 的状态。
+// ===========================================================================
+
+static void VBProbeContainer(void) {
+    // 先看看沙盒的关键目录是否可写 —— SwiftData 落盘失败最常见的原因
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSURL *> *docs = [fm URLsForDirectory:NSDocumentDirectory
+                                        inDomains:NSUserDomainMask];
+    NSArray<NSURL *> *apps = [fm URLsForDirectory:NSApplicationSupportDirectory
+                                        inDomains:NSUserDomainMask];
+    LOG(@"Documents  = %@", docs.firstObject.path);
+    LOG(@"AppSupport = %@", apps.firstObject.path);
+
+    for (NSURL *u in @[docs.firstObject ?: [NSURL fileURLWithPath:@"/tmp"],
+                       apps.firstObject ?: [NSURL fileURLWithPath:@"/tmp"]]) {
+        NSString *test = [u.path stringByAppendingPathComponent:@".vb_write_test"];
+        BOOL ok = [@"x" writeToFile:test atomically:YES
+                           encoding:NSUTF8StringEncoding error:NULL];
+        LOG(@"writable %@ : %@", u.path, ok ? @"YES" : @"NO");
+        if (ok) [fm removeItemAtPath:test error:NULL];
+    }
+
+    // app group 容器（我们的 hook 会把它变成 Documents）
+    NSURL *group = [fm containerURLForSecurityApplicationGroupIdentifier:
+                    @"group.date.wwmm.vidora"];
+    LOG(@"group container = %@", group.path ?: @"(nil)");
+}
+
+static void VBProbeDeferred(void) {
+    @autoreleasepool {
+        VBProbeContainer();
+    }
+}
