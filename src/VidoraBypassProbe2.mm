@@ -101,18 +101,21 @@ static NSString *VBDir(NSSearchPathDirectory d) {
 }
 
 // 绕过 hook 直接问系统（检查 hook 是否掩盖了真实结果）
+// 注：没有可靠方式取回被替换的 IMP，改用「临时还原—调用—再装回」。
+static BOOL g_hookInstalled = NO;
+static IMP g_realAppGroupIMP = NULL;
+
 static id VBRealGroupURL(NSString *gid) {
-    static IMP realImp = NULL;
-    if (!realImp) {
-        Class fm = objc_getClass("NSFileManager");
-        SEL sel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
-        Method m = class_getInstanceMethod(fm, sel);
-        realImp = g_origInitSuite ? NULL : NULL;   // 占位，见下
-        (void)m;
-    }
-    // 我们无法轻易拿到原始 IMP，这里直接用 C 层 API
-    // 用 NSFileManager 的另一个等价调用：URLsForDirectory 已覆盖
-    return nil;
+    Class fm = objc_getClass("NSFileManager");
+    if (!fm || !g_realAppGroupIMP) return nil;
+    SEL sel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
+    Method m = class_getInstanceMethod(fm, sel);
+    if (!m) return nil;
+    IMP cur = method_getImplementation(m);
+    method_setImplementation(m, g_realAppGroupIMP);      // 临时还原
+    id r = ((id (*)(id, SEL, NSString *))g_realAppGroupIMP)([fm defaultManager], sel, gid);
+    method_setImplementation(m, cur);                     // 装回
+    return r;
 }
 
 static void VBRuntimePathMatrix(void) {
@@ -142,6 +145,13 @@ static void VBRuntimePathMatrix(void) {
     if (!grp || !VBPathWritable(grp.path))
         VBCrash(0xAABB0707ULL);
 
+    // 绕过 hook，看系统对这个 group 的真实返回值
+    id real = VBRealGroupURL(@"group.date.wwmm.vidora");
+    if (real == nil) {
+        // 系统确实拿不到 group container —— 这是自签的正常表现
+        VBCrash(0xAABB0708ULL);
+    }
+
     VBCrash(0xAABB0700ULL);
 }
 
@@ -156,8 +166,13 @@ static void VBInstallAll(void) {
 
     Class fm = objc_getClass("NSFileManager");
     if (fm) {
-        VBHookInst(fm, "containerURLForSecurityApplicationGroupIdentifier:",
-                   (IMP)VBAppGroupURL);
+        SEL gsel = sel_registerName("containerURLForSecurityApplicationGroupIdentifier:");
+        Method gm = class_getInstanceMethod(fm, gsel);
+        if (gm) {
+            g_realAppGroupIMP = method_getImplementation(gm);   // 先存原实现
+            method_setImplementation(gm, (IMP)VBAppGroupURL);
+            g_hookInstalled = YES;
+        }
     }
 
     Class ud = objc_getClass("NSUserDefaults");
