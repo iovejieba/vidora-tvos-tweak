@@ -1,55 +1,54 @@
 //
-//  VidoraBypassMem.mm — 内存库 + 诊断
+//  VidoraBypassMem.mm — 内存库版（去探针）
 //
 //  ═══════════════════════════════════════════════════════════════
-//  已确认的事实（ips 实测，勿再猜）
+//  演进（每一步都有 ips 实测支撑）
 //  ═══════════════════════════════════════════════════════════════
-//    v1  0xAABB0001 → SwiftData **确实**调用 ObjC 的
-//         -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]
-//         调用链 VBAppGroupURL ← 0x10047BE8 ← 0x10003A120(c1)
-//    v2  0xAABB0004 → Documents 拿到、目录存在，但**写文件失败**
-//
-//  所以：问题不在 GroupContainer / CloudKit，而在磁盘写入。
+//    v1 0xAABB0001 → SwiftData 确实调用 ObjC app group 方法
+//    v2 0xAABB0004 → Documents 存在但写文件失败
+//    v3 0xAABB0011 → 探针在 g_appGroupCalls>3 时主动崩，
+//                    但栈已进入 sub_100535D0C（App 正常初始化阶段），
+//                    证明 **四个 ModelContainer 全部通过**，
+//                    只是探针条件太严造成的误报。
 //
 //  ═══════════════════════════════════════════════════════════════
-//  本版策略：全容器切纯内存库 + 探针
+//  本版：去掉主动崩溃，只做 hook，让 App 自己跑
 //  ═══════════════════════════════════════════════════════════════
 //
-//  二进制侧（不改 dylib 也能测）：
-//    c1 主/回退、c2 主/回退 的 isStoredInMemoryOnly: 0 → 1
-//    c3 的 a1（来自 0x3B6A0 MOV W0,#0）→ MOV W0,#1
-//    c4 本来就是 1
+//  hook 行为：
+//    把 group container 指到 Documents（SenPlayer 做法）
+//    并预建 Library/Application Support，减少 SwiftData 内部失败
 //
-//  dylib 侧只做探针：
-//    0xAABB0010  内存库路径走到了 hook（说明 SwiftData 仍解析 group）
-//    0xAABB0011  hook 返回 Documents 后，SwiftData 又要求写盘（不该发生）
-//
-//  如果 c1 成功启动，App.main 会继续 → 主界面
+//  不再有主动崩溃，App 能跑到哪就是哪。
 //
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-static void VBCrash(uint64_t code) {
-    volatile uint64_t *p = (volatile uint64_t *)code;
-    *p = 1;
-}
-
-// 只统计调用次数，不写盘、不阻塞
-static volatile int g_appGroupCalls = 0;
+static volatile int g_calls = 0;
 
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
-    g_appGroupCalls++;
+    g_calls++;
 
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
                              inDomains:NSUserDomainMask] lastObject];
+    if (!docs) docs = [fm temporaryDirectory];
 
-    // 纯内存库下，SwiftData 理论上不该走到这里要写盘。
-    // 如果走到这里，说明内存开关没完全生效 —— 用地址标记出来。
-    if (g_appGroupCalls > 3) {
-        VBCrash(0xAABB0011ULL);
-    }
+    // 预建 SwiftData 会拼的子目录，尽力而为
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString *> *subs = @[
+            @"Library",
+            @"Library/Application Support",
+            @"Library/Caches",
+        ];
+        for (NSString *s in subs) {
+            NSURL *d = [docs URLByAppendingPathComponent:s isDirectory:YES];
+            [fm createDirectoryAtURL:d withIntermediateDirectories:YES
+                          attributes:nil error:NULL];
+        }
+    });
 
     return docs;
 }
@@ -58,7 +57,7 @@ static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
 @end
 
 int vb_install(void) { return 0; }
-int vb_version(void) { return 0x040000; }
+int vb_version(void) { return 0x040001; }
 
 @implementation VidoraBypassLoader
 
