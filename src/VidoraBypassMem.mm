@@ -151,12 +151,16 @@ static void VBInstallAll(void) {
 @interface VidoraBypassLoader : NSObject
 @end
 
-int vb_install(void) { return 0; }
+int vb_install(void) {
+    @autoreleasepool { VBInstallAll(); }
+    return 0;
+}
 int vb_version(void) { return 0x050000; }
 
 @implementation VidoraBypassLoader
 
 + (void)load {
+    // 立即安装；vb_install 也保留，供外部/CI 引用
     @autoreleasepool {
         VBInstallAll();
     }
