@@ -46,7 +46,7 @@ jobs:
           echo "using SDK: $SDK"
           mkdir -p build
 
-          for ST in 1 2 3 4; do
+          for ST in 0; do
             clang \
               -target arm64-apple-tvos12.0 \
               -isysroot "$SDK" \
@@ -59,7 +59,7 @@ jobs:
               -Wno-nullability-completeness \
               -Wno-macro-redefined \
               -DVB_STAGE=$ST \
-              -o build/Probe_stage$ST.dylib \
+              -o build/Final.dylib \
               src/VidoraBypassProbe2.mm \
               -framework Foundation \
               -framework CoreFoundation \
@@ -67,7 +67,7 @@ jobs:
               -Wl,-install_name,@rpath/VidoraBypass.dylib \
               -Wl,-undefined,dynamic_lookup
           done
-          cp build/Probe_stage1.dylib build/VidoraBypassMem.dylib
+          cp build/Final.dylib build/VidoraBypassMem.dylib
 
           ls -la build/*.dylib
 
@@ -77,5 +77,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: VidoraBypass.dylib
-          path: build/*.dylib
+          path: build/VidoraBypassMem.dylib
           if-no-files-found: error

@@ -1,39 +1,31 @@
 //
-//  VidoraBypassMem.mm — 同步分点探针
+//  VidoraBypassMem.mm — 五层（去掉 +load 的文件系统操作）
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  事实
+//  DD4 探针结论（ips 实测）
 //  ═══════════════════════════════════════════════════════════════════════
-//    BB（内存库 + E 修复）→ 正常启动 ✅
-//    CC（磁盘库 + E 修复）→ **点开秒闪退，无 ips**
+//    崩溃地址 0xAABB0402 ⇒ createDirectoryAtURL **失败**
+//    调用栈：
+//        VBCreateDir
+//        VBAppGroupURL
+//        +[VidoraBypassLoader load]      ← 我自己在 +load 里主动调的
+//        dyld4::prepare
 //
-//  秒退 = 极早期崩溃，尚未走到能产生 ips 的阶段。
-//  看门狗（6 秒）来不及，必须改成**同步崩溃**：在关键节点立刻崩，
-//  立即就能拿到 ips。
+//    ⇒ +load 跑在 dyld 初始化阶段，**沙盒还没挂载**，
+//      此时任何文件系统写入都失败。
+//
+//    ⇒ 证实：磁盘失败是「时机」问题，不是权限/路径问题。
 //
 //  ═══════════════════════════════════════════════════════════════════════
-//  探针点（每次只启用一个，值为 STAGE）
+//  本版修复
 //  ═══════════════════════════════════════════════════════════════════════
-//    STAGE 1  进入 +load，装好 hook 后立刻崩
-//    STAGE 2  E 层第一次被调用时崩
-//    STAGE 3  createDirectoryAtURL 第一次被调用时崩
-//    STAGE 4  createDirectoryAtURL 返回后崩（看结果）
-//    STAGE 0  不崩（正常运行，用于确认基线）
-//
-//  编译期用 -DVB_STAGE=n 选择。默认 0。
+//    1. +load 里**不做任何文件系统操作**，只装 hook
+//    2. 目录创建完全交给 App 自己调用 E 层时触发（那时沙盒已就绪）
+//    3. 预建目录的逻辑保留在 E 层内部，每次调用都检查
 //
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-
-#ifndef VB_STAGE
-#define VB_STAGE 0
-#endif
-
-static void VBCrash(uint64_t code) {
-    volatile uint64_t *p = (volatile uint64_t *)code;
-    *p = 1;
-}
 
 // ---------------------------------------------------------------------------
 // 钩子工具
@@ -63,33 +55,14 @@ static id VBNilCK1(id self, SEL _cmd, id a) { return nil; }
 static id VBNilPF2(id self, SEL _cmd, id a, id b) { return nil; }
 
 // ---------------------------------------------------------------------------
-// createDirectoryAtURL hook
-// ---------------------------------------------------------------------------
-typedef BOOL (*VBCreateDirFn)(id, SEL, NSURL *, BOOL, NSDictionary *, NSError **);
-static VBCreateDirFn g_origCreateDir = NULL;
-
-static BOOL VBCreateDir(id self, SEL _cmd, NSURL *url, BOOL intermediate,
-                        NSDictionary *attrs, NSError **err) {
-#if VB_STAGE == 3
-    VBCrash(0xAABB0303ULL);          // 一进来就崩
-#endif
-    BOOL r = g_origCreateDir ? g_origCreateDir(self, _cmd, url, intermediate, attrs, err) : NO;
-#if VB_STAGE == 4
-    // 成功 → 0xAABB0401；失败 → 0xAABB0402
-    VBCrash(r ? 0xAABB0401ULL : 0xAABB0402ULL);
-#endif
-    return r;
-}
-
-// ---------------------------------------------------------------------------
-// E 层
+// E 层：App Group -> Documents
+//
+// 目录创建在 App 调用时进行（沙盒已就绪）。
+// 每次都检查，幂等。
 // ---------------------------------------------------------------------------
 static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
-#if VB_STAGE == 2
-    VBCrash(0xAABB0302ULL);
-#endif
-
     NSFileManager *fm = [NSFileManager defaultManager];
+
     NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
                              inDomains:NSUserDomainMask] lastObject];
     if (!docs) docs = [fm temporaryDirectory];
@@ -109,7 +82,7 @@ static id VBAppGroupURL(id self, SEL _cmd, NSString *groupID) {
 }
 
 // ---------------------------------------------------------------------------
-// E2 层
+// E2 层（+1 引用契约）
 // ---------------------------------------------------------------------------
 typedef id (*VBInitSuiteFn)(id, SEL, NSString *);
 static VBInitSuiteFn g_origInitSuite = NULL;
@@ -124,7 +97,7 @@ static id VBInitWithSuiteName(id self, SEL _cmd, NSString *suite) {
 }
 
 // ---------------------------------------------------------------------------
-// 安装
+// 安装（只装 hook，不碰文件系统）
 // ---------------------------------------------------------------------------
 static void VBInstallAll(void) {
     Class ck = objc_getClass("CKContainer");
@@ -139,13 +112,6 @@ static void VBInstallAll(void) {
     if (fm) {
         VBHookInst(fm, "containerURLForSecurityApplicationGroupIdentifier:",
                    (IMP)VBAppGroupURL);
-
-        SEL cd = sel_registerName("createDirectoryAtURL:withIntermediateDirectories:attributes:error:");
-        Method m = class_getInstanceMethod(fm, cd);
-        if (m) {
-            g_origCreateDir = (VBCreateDirFn)method_getImplementation(m);
-            method_setImplementation(m, (IMP)VBCreateDir);
-        }
     }
 
     Class ud = objc_getClass("NSUserDefaults");
@@ -166,19 +132,14 @@ int vb_install(void) {
     @autoreleasepool { VBInstallAll(); }
     return 0;
 }
-int vb_version(void) { return 0x0A0000 + VB_STAGE; }
+int vb_version(void) { return 0x0B0000; }
 
 @implementation VidoraBypassLoader
 
 + (void)load {
+    // 只装 hook。**不做任何文件系统操作** —— +load 阶段沙盒未挂载。
     @autoreleasepool {
         VBInstallAll();
-
-#if VB_STAGE == 1
-        VBCrash(0xAABB0301ULL);      // hook 装好就崩，验证 +load 本身没问题
-#endif
-
-        (void)VBAppGroupURL(nil, nil, @"group.date.wwmm.vidora");
     }
 }
 
