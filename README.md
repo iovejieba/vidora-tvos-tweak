@@ -128,3 +128,67 @@ Top Shelf 只是 Apple TV 主屏顶部推荐位，删掉不影响启动 / 播放
 7 天滚动窗口。想立刻知道哪天恢复，去
 [developer.apple.com/account/resources/identifiers](https://developer.apple.com/account/resources/identifiers/list)
 数一下现有 App ID，超过 10 天前的那些会自动释放额度。
+
+## ⚠️ dump 包的 LC_DYLD_INFO_ONLY 是截断的（真机 bad bind opcode）
+
+真机闪退 `.ips`：
+```
+"termination": {"namespace":"DYLD","reasons":["bad bind opcode 0x00"]}
+frames: dyld4::prepare -> dyld4::halt
+```
+
+崩在 dyld 的 prepare 阶段，App 代码一行没跑。根因：
+
+```
+off      cmd                     cmdsize  应有
+0x1318   0x80000033 DYLD_INFO    16       48
+```
+
+dump 工具把 `dyld_info_command` 截成 16 字节，后 4 个字段
+（weak_bind_off/size、lazy_bind_off/size、export_off/size）被
+`LC_SYMTAB` 覆盖。dyld 按 cmdsize=16 跳到下一条命令，
+把 `rebase_off`(=0x2799808) 当命令头解析 → 垃圾 bind 表 → abort。
+
+### 那两条「非法 load command」不是垃圾，是丢失字段的替身
+
+```
+0x32F8  cmd=0x26  version=0x288AA20  sdk=0x2CB98
+0x3308  cmd=0x29  version=0x28B75B8  sdk=0
+```
+
+四个值与 `__LINKEDIT` 布局严丝合缝：
+
+| 假命令字段 | 值 | 真实字段 |
+|---|---|---|
+| `0x26`.version | 0x288AA20 | `bind_off` = rebase 结束 |
+| `0x26`.sdk | 0x2CB98 | `bind_size` = symoff − bind_off |
+| `0x29`.version | 0x28B75B8 | `weak_bind_off` = symoff |
+| `0x29`.sdk | 0 | `weak_bind_size` = 0 |
+
+完整布局（全部首尾相接，无重叠）：
+
+```
+export   0x2748000 + 0x51808 = 0x2799808   rebase 起点
+rebase   0x2799808 + 0xF1218 = 0x288AA20   bind 起点
+bind     0x288AA20 + 0x2CB98 = 0x28B75B8   symtab 起点
+symtab   0x28B75B8 (9959 项 × 16)          strtab 起点
+strtab   0x28DE430 + 0x4F2D0 = 0x292D700
+weak/lazy size = 0（数据已并进 bind 段）
+```
+
+### 修法
+
+不是「删两条命令」，而是：
+1. `cmdsize` 改回 48，用那 4 个值补回被覆盖的字段
+2. `weak_bind` / `lazy_bind` 的 **size 置 0**（数据在 bind 里，没有再单列）
+3. 把两条假命令从 chain 里摘掉（载荷已搬回原位）
+4. SYMTAB / DYSYMTAB 后移到 dyld 之后（dyld 会盖住它们，必须先拷贝原件）
+5. 重新计算 ncmds / sizeofcmds
+
+> **关键陷阱**：`fix_dyld_info.py` 必须**最先**跑。
+> `patch_vidora.py` 把删假命令当成独立修复，删了不补字段 → dyld 直接崩。
+> 出包请用 `build_final.py`，它按「先修 dyld → 再 AOB → 最后注入」的顺序。
+
+```bash
+python scripts/build_final.py --ipa "Vidora (tvOS)_1.0.7.ipa"     --dylib VidoraBypass.dylib --out final.ipa [--bundle-id com.xxx]
+```
